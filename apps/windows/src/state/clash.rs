@@ -258,6 +258,21 @@ pub struct Rule {
     pub proxy: String,
     #[serde(default)]
     pub size: Option<i64>,
+    /// Only sing-box builds that support temporary rule toggles report these.
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub disabled: Option<bool>,
+}
+
+impl Rule {
+    /// The toggle handle, if the core exposes one for this rule.
+    pub fn toggle_id(&self) -> Option<&str> {
+        self.uuid.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    pub fn is_disabled(&self) -> bool {
+        self.disabled == Some(true)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -447,18 +462,6 @@ pub async fn update_proxy_provider(ep: Endpoint, name: &str) -> Result<(), ApiEr
         .map(|_| ())
 }
 
-pub async fn healthcheck_proxy_provider(ep: Endpoint, name: &str) -> Result<(), ApiError> {
-    request::<Value>(
-        ep,
-        reqwest::Method::GET,
-        format!("/providers/proxies/{}/healthcheck", encode(name)),
-        None,
-        Duration::from_secs(30),
-    )
-    .await
-    .map(|_| ())
-}
-
 pub async fn rules(ep: Endpoint) -> Result<Vec<Rule>, ApiError> {
     Ok(get::<RulesResp>(ep, "/rules").await?.rules)
 }
@@ -469,6 +472,14 @@ pub async fn rule_providers(ep: Endpoint) -> Result<Vec<RuleProvider>, ApiError>
 
 pub async fn update_rule_provider(ep: Endpoint, name: &str) -> Result<(), ApiError> {
     request::<Value>(ep, reqwest::Method::PUT, format!("/providers/rules/{}", encode(name)), None, Duration::from_secs(120))
+        .await
+        .map(|_| ())
+}
+
+/// Flips a rule's temporary disabled state; the core toggles it, no body is sent.
+/// The change lasts until the core restarts or reloads its config.
+pub async fn toggle_rule(ep: Endpoint, uuid: &str) -> Result<(), ApiError> {
+    request::<Value>(ep, reqwest::Method::PUT, format!("/rules/{}", encode(uuid)), None, DEFAULT_TIMEOUT)
         .await
         .map(|_| ())
 }
@@ -692,5 +703,23 @@ mod tests {
         assert_eq!(ws_url(&ep, "/logs", &[("level", "info".into())]), "ws://127.0.0.1:9090/logs?token=a%20b&level=info");
         assert_eq!(encode("🇭🇰 HK/1"), "%F0%9F%87%AD%F0%9F%87%B0%20HK%2F1");
         assert_eq!(ep.address(), "127.0.0.1:9090");
+    }
+
+    #[test]
+    fn rule_toggle_fields() {
+        let rules: RulesResp = serde_json::from_str(
+            r#"{"rules":[
+                {"type":"DomainSuffix","payload":"a.com","proxy":"DIRECT","uuid":" 9f2c ","disabled":true},
+                {"type":"Match","payload":"","proxy":"Proxy","uuid":"  "},
+                {"type":"GeoIP","payload":"cn","proxy":"DIRECT"}
+            ]}"#,
+        )
+        .unwrap();
+        let r = &rules.rules;
+        assert_eq!(r[0].toggle_id(), Some("9f2c"));
+        assert!(r[0].is_disabled());
+        assert_eq!(r[1].toggle_id(), None);
+        assert!(!r[1].is_disabled());
+        assert_eq!(r[2].toggle_id(), None);
     }
 }

@@ -76,16 +76,22 @@ impl Measurements {
     }
 
     pub fn finish_latency(&mut self, job: &Job, target: &str, delay: i64, now: i64) {
-        let urls = self.latency.entry(job.name.clone()).or_default();
-        if urls.get(&job.url).is_none_or(|sample| sample.at <= now) {
-            urls.insert(
-                job.url.clone(),
-                Sample {
-                    target: target.into(),
-                    at: now,
-                    delay,
-                },
-            );
+        // A group test measures the node it resolves to. Recording the result
+        // under that node too shares it with the node itself and with every
+        // other group, nested or not, that currently resolves to it.
+        let owners = std::iter::once(job.name.as_str()).chain((target != job.name).then_some(target));
+        for owner in owners {
+            let urls = self.latency.entry(owner.to_owned()).or_default();
+            if urls.get(&job.url).is_none_or(|sample| sample.at <= now) {
+                urls.insert(
+                    job.url.clone(),
+                    Sample {
+                        target: target.into(),
+                        at: now,
+                        delay,
+                    },
+                );
+            }
         }
         if job.ipv6 {
             if let Some(pending) = self.pending.iter_mut().find(|pending| *pending == job) {
@@ -386,6 +392,29 @@ mod tests {
         assert!(data.invalidate_missing_history(&missing, Some(NOW - 20_000), NOW + 100));
         assert_eq!(data.delay("node", "leaf", &job.url, NOW + 100), Some(0));
         assert!(data.ipv6("leaf", NOW + 100));
+    }
+
+    #[test]
+    fn group_results_reach_the_resolved_node_and_sibling_groups() {
+        let mut data = Measurements::default();
+        let outer = Job {
+            name: "outer".into(),
+            ..job(false)
+        };
+        data.finish_latency(&outer, "leaf", 61, NOW);
+        let url = outer.url.as_str();
+        assert_eq!(data.delay("outer", "leaf", url, NOW), Some(61));
+        assert_eq!(data.delay("leaf", "leaf", url, NOW), Some(61));
+        // Another group (nested inside "outer" or not) that resolves to "leaf".
+        assert_eq!(data.delay("inner", "leaf", url, NOW), Some(61));
+        // Once a group is switched away from "leaf" its old result no longer applies.
+        assert_eq!(data.delay("outer", "elsewhere", url, NOW), None);
+        // A failure stays until a newer result arrives, also across page reloads.
+        data.finish_latency(&Job { name: "leaf".into(), ..job(false) }, "leaf", 0, NOW + 5);
+        let mut data = restore(&data);
+        assert!(!data.observe_history("leaf", url, false, Some((NOW + 1, 70)), None, NOW + 10));
+        assert_eq!(data.delay("inner", "leaf", url, NOW + 10), Some(0));
+        assert_eq!(data.delay("outer", "leaf", url, NOW + 10), Some(0));
     }
 
     #[test]

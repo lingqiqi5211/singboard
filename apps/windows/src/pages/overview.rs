@@ -1,6 +1,7 @@
 //! Overview dashboard backed by the application's traffic and connection stores.
 
 mod charts;
+mod exit_ip;
 mod probes;
 
 use std::{
@@ -91,6 +92,8 @@ struct Overview {
     probes: Probes,
     proxies: Option<Result<HashMap<String, Proxy>, String>>,
     proxy_task: Option<Task<()>>,
+    /// Proxy mode last seen, to refresh the exit as soon as it changes.
+    seen_mode: String,
     /// sing-box version, fetched by the sidebar.
     version: Entity<Option<String>>,
     /// Staggered entrance on first show; cleared once it has played.
@@ -101,6 +104,8 @@ struct Overview {
 /// Stagger step between intro items and the time after which the wrappers are dropped.
 const INTRO_STEP_MS: u64 = 45;
 const INTRO_TOTAL_MS: u64 = 8 * INTRO_STEP_MS + motion::CARD_MS + 120;
+/// How often the exit route is re-read while the overview is on screen.
+const PROXY_POLL: Duration = Duration::from_secs(3);
 
 impl Overview {
     fn new(cx: &mut Context<Self>) -> Self {
@@ -110,8 +115,23 @@ impl Overview {
             .detach();
         cx.observe(&service::entity(cx), |_, _, cx| cx.notify())
             .detach();
-        cx.observe(&mode::entity(cx), |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&mode::entity(cx), |page, mode, cx| {
+            let current = mode.read(cx).mode.clone();
+            if current != page.seen_mode {
+                page.seen_mode = current;
+                page.restart_proxy_refresh(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&nav::entity(cx), |page, _, cx| {
+            if nav::current(cx) == Page::Overview {
+                page.start_proxy_refresh(cx);
+            } else {
+                page.proxy_task = None;
+            }
+        })
+        .detach();
         cx.observe(&appcfg::entity(cx), |_, _, cx| cx.notify())
             .detach();
         cx.observe(&configops::entity(cx), |_, _, cx| cx.notify())
@@ -129,7 +149,7 @@ impl Overview {
                     page.paused = None;
                     page.proxies = None;
                     page.proxy_task = None;
-                    page.probes = Probes::default();
+                    page.probes.reset();
                     page.start_proxy_refresh(cx);
                     page.start_probes(cx);
                 }
@@ -141,9 +161,10 @@ impl Overview {
             paused: None,
             group: GroupBy::Rule,
             show_ip: false,
-            probes: Probes::default(),
+            probes: Probes::new(),
             proxies: None,
             proxy_task: None,
+            seen_mode: mode::entity(cx).read(cx).mode.clone(),
             version,
             intro: true,
             intro_task: None,
@@ -155,13 +176,48 @@ impl Overview {
 
     fn start_probes(&mut self, cx: &mut Context<Self>) {
         if lifecycle::core_running(cx) {
-            self.probes.check_ips(cx);
+            let fingerprint = self.exit_fingerprint(cx);
+            self.probes.restore_ips(fingerprint, cx);
             self.probes.check_sites(cx);
         }
     }
 
+    /// The route traffic to ip.sb is expected to take: the mode, the resolved
+    /// default exit chain and every selector's choice. `None` until known.
+    fn exit_fingerprint(&self, cx: &App) -> Option<String> {
+        let mode = mode::entity(cx).read(cx).mode.to_ascii_lowercase();
+        if mode == "direct" {
+            return Some(mode);
+        }
+        let proxies = self.proxies.as_ref()?.as_ref().ok()?;
+        if mode.is_empty() {
+            return None;
+        }
+        let chain = resolve_exit(proxies, &mode).unwrap_or_default().join(">");
+        // Only manual choices: url-test groups re-pick on their own and would
+        // keep asking ip.sb again.
+        let mut selections: Vec<_> = proxies
+            .iter()
+            .filter(|(_, p)| p.kind.eq_ignore_ascii_case("selector"))
+            .filter_map(|(name, p)| Some(format!("{name}={}", p.now.as_deref()?)))
+            .collect();
+        selections.sort_unstable();
+        Some(format!("{mode}|{chain}|{}", selections.join(";")))
+    }
+
+    fn restart_proxy_refresh(&mut self, cx: &mut Context<Self>) {
+        self.proxy_task = None;
+        self.start_proxy_refresh(cx);
+    }
+
+    /// Re-reads the proxy list every few seconds while the overview is the shown
+    /// page, so the default exit follows node and mode changes made elsewhere.
     fn start_proxy_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.proxy_task.is_some() || !lifecycle::core_running(cx) || !lifecycle::visible(cx) {
+        if self.proxy_task.is_some()
+            || !lifecycle::core_running(cx)
+            || !lifecycle::visible(cx)
+            || nav::current(cx) != Page::Overview
+        {
             return;
         }
         let endpoint = Endpoint::current(cx);
@@ -173,13 +229,16 @@ impl Overview {
                 if this
                     .update(cx, |page, cx| {
                         page.proxies = Some(result);
+                        if let Some(fingerprint) = page.exit_fingerprint(cx) {
+                            page.probes.exit_route(fingerprint, cx);
+                        }
                         cx.notify();
                     })
                     .is_err()
                 {
                     return;
                 }
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor().timer(PROXY_POLL).await;
             }
         }));
     }
@@ -336,7 +395,10 @@ impl Overview {
                             .tooltip("重新检测出口 IP")
                             .disabled(!running || self.probes.ip_busy())
                             .on_click(move |_, _, cx| {
-                                refresh.update(cx, |page, cx| page.probes.check_ips(cx))
+                                refresh.update(cx, |page, cx| {
+                                    let fingerprint = page.exit_fingerprint(cx);
+                                    page.probes.check_ips([true; 2], fingerprint, cx);
+                                })
                             }),
                     ),
             )

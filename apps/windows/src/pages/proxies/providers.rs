@@ -6,7 +6,7 @@ use gpui::{
     prelude::FluentBuilder, px, radians, svg,
 };
 
-use super::{ProviderAction, Proxies, contains, parts, testing};
+use super::{Proxies, contains, parts, testing};
 use crate::{
     motion, prefs,
     state::{appcfg, clash::ProxyProvider},
@@ -31,6 +31,20 @@ fn expire_date(expire: f64, offset_secs: i64) -> String {
     }
 }
 
+/// The per-card check button; it shows `done/total` while the provider is being tested.
+fn check_button(provider: &str, progress: Option<(usize, usize)>) -> ui::Btn {
+    let button = ui::btn(ElementId::Name(
+        format!("proxy-provider-check-{provider}").into(),
+    ))
+    .ghost()
+    .small()
+    .icon("zap");
+    match progress {
+        Some((done, total)) => button.label(format!("{done}/{total}")),
+        None => button,
+    }
+}
+
 impl Proxies {
     pub(super) fn providers_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tk(cx);
@@ -45,6 +59,14 @@ impl Proxies {
         let all: Vec<_> = self.providers.iter().map(|p| p.name.clone()).collect();
         let check = all.clone();
         let busy = self.loading || !self.provider_work.is_empty() || all.is_empty();
+        let checking = self
+            .providers
+            .iter()
+            .filter_map(|p| self.batch_progress(&testing::provider_batch(&p.name)))
+            .fold(None, |sum: Option<(usize, usize)>, (done, total)| {
+                let (d, t) = sum.unwrap_or_default();
+                Some((d + done, t + total))
+            });
         let width = window.viewport_size().width - px(crate::shell::SIDEBAR_W + 56. + 40.);
         let columns = (((width + px(8.)) / px(198.)) as usize).max(1);
         ui::col()
@@ -74,10 +96,13 @@ impl Proxies {
                     .child(
                         ui::btn("proxy-providers-check")
                             .icon("zap")
-                            .label("全部健康检查")
-                            .disabled(busy)
+                            .label(match checking {
+                                Some((done, total)) => format!("测速中 {done}/{total}"),
+                                None => "全部健康检查".into(),
+                            })
+                            .disabled(busy || checking.is_some() || !self.queue_restored)
                             .on_click(cx.listener(move |p, _, _, cx| {
-                                p.provider_action(check.clone(), ProviderAction::Check, cx)
+                                p.check_providers(check.clone(), cx)
                             })),
                     )
                     .child(
@@ -87,7 +112,7 @@ impl Proxies {
                             .label("全部更新")
                             .disabled(busy)
                             .on_click(cx.listener(move |p, _, _, cx| {
-                                p.provider_action(all.clone(), ProviderAction::Update, cx)
+                                p.update_providers(all.clone(), cx)
                             })),
                     ),
             )
@@ -120,6 +145,7 @@ impl Proxies {
         let update = p.name.clone();
         let busy = self.provider_work.contains(&p.name);
         let disabled = busy || self.loading;
+        let progress = self.batch_progress(&testing::provider_batch(&p.name));
         let url = p
             .test_url
             .clone()
@@ -128,9 +154,15 @@ impl Proxies {
         let delays: Vec<_> = p
             .proxies
             .iter()
-            .map(|n| (n.name.as_str(), self.delay(&n.name, &url)))
+            .map(|n| {
+                (
+                    n.name.as_str(),
+                    self.delay(&n.name, &url),
+                    self.is_testing(&n.name, &url),
+                )
+            })
             .collect();
-        let tested = delays.iter().filter(|(_, d)| d.is_some()).count();
+        let tested = delays.iter().filter(|(_, d, _)| d.is_some()).count();
         let now = appcfg::now_ms();
         let updated = p
             .updated_at
@@ -249,16 +281,15 @@ impl Proxies {
             .flex_none()
             .gap(px(2.))
             .child(
-                ui::btn(ElementId::Name(
-                    format!("proxy-provider-check-{}", p.name).into(),
-                ))
-                .ghost()
-                .small()
-                .icon("zap")
-                .tooltip(if busy { "处理中…" } else { "健康检查" })
-                .disabled(disabled)
+                check_button(&p.name, progress)
+                .tooltip(match progress {
+                    Some((done, total)) => format!("测速中 {done}/{total}"),
+                    None if busy => "处理中…".into(),
+                    None => "健康检查".into(),
+                })
+                .disabled(disabled || progress.is_some() || !self.queue_restored)
                 .on_click(cx.listener(move |p, _, _, cx| {
-                    p.provider_action(vec![check.clone()], ProviderAction::Check, cx)
+                    p.check_providers(vec![check.clone()], cx)
                 })),
             )
             .when(!p.vehicle_type.eq_ignore_ascii_case("inline"), |d| {
@@ -272,7 +303,7 @@ impl Proxies {
                     .tooltip(if busy { "处理中…" } else { "更新" })
                     .disabled(disabled)
                     .on_click(cx.listener(move |p, _, _, cx| {
-                        p.provider_action(vec![update.clone()], ProviderAction::Update, cx)
+                        p.update_providers(vec![update.clone()], cx)
                     })),
                 )
             });
@@ -280,13 +311,15 @@ impl Proxies {
         let dots = ui::row()
             .flex_wrap()
             .gap(px(5.))
-            .children(delays.iter().enumerate().map(|(i, (name, delay))| {
+            .children(delays.iter().enumerate().map(|(i, (name, delay, testing))| {
                 let tip = match delay {
+                    _ if *testing => format!("{name}: 测速中"),
                     Some(ms) if *ms > 0 => format!("{name}: {ms} ms"),
                     Some(_) => format!("{name}: 超时"),
                     None => format!("{name}: 未测速"),
                 };
                 parts::latency_dot(*delay, 12., &t)
+                    .when(*testing, |d| d.border_2().border_color(t.accent))
                     .id(ElementId::NamedInteger(
                         format!("proxy-provider-dot-{}", p.name).into(),
                         i as u64,
@@ -298,7 +331,7 @@ impl Proxies {
 
         let nodes: Vec<&str> = delays
             .iter()
-            .map(|(n, _)| *n)
+            .map(|(n, _, _)| *n)
             .filter(|n| contains(n, &self.query) || contains(&p.name, &self.query))
             .collect();
 

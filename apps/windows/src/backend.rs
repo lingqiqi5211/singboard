@@ -142,7 +142,18 @@ pub async fn service_status() -> Result<ServiceStatus, String> {
         uptime_seconds: s.uptime_seconds,
         cpu_percent: None,
         memory_bytes: None,
+        exit_code: core::service::failed_exit_code(&s),
     })
+}
+
+/// Last line of the service error log for a crashed core, or the exit code.
+pub async fn service_failure_detail(exit_code: u32) -> String {
+    call(move |c| async move { core::service::failure_detail(&c, exit_code).await }).await
+}
+
+/// Confirms the Clash API answers after a start; `Ok` carries the core version.
+pub async fn service_wait_api_ready(url: String, secret: String) -> Result<String, String> {
+    call(move |_| async move { core::service::wait_api_ready(&url, &secret).await }).await
 }
 
 pub async fn service_component_sync() -> Result<String, String> {

@@ -81,6 +81,8 @@ struct Rules {
     config_error: Option<String>,
     epoch: u64,
     updating: HashSet<String>,
+    /// Rule uuid -> the disabled state requested while the toggle is in flight.
+    toggling: HashMap<String, bool>,
 }
 
 pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
@@ -153,6 +155,7 @@ pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
             config_error: None,
             epoch: 0,
             updating: HashSet::new(),
+            toggling: HashMap::new(),
         }
     });
     page.update(cx, |p, cx| {
@@ -198,11 +201,12 @@ impl Rules {
         self.detail = Detail::default();
         self.probe = Probe::default();
         self.updating.clear();
+        self.toggling.clear();
         cx.notify();
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        if !self.ready || self.loading || !self.updating.is_empty() {
+        if !self.ready || self.loading || !self.updating.is_empty() || !self.toggling.is_empty() {
             return;
         }
         self.loading = true;
@@ -241,6 +245,7 @@ impl Rules {
                 match rules {
                     Ok(rules) => {
                         p.rules = rules;
+                        apply_pending(&mut p.rules, &p.toggling);
                         p.error = None;
                     }
                     Err(e) => p.error = Some(e.reason()),
@@ -441,6 +446,41 @@ impl Rules {
         .detach();
     }
 
+    /// Temporarily disables or re-enables a rule. The row flips at once and
+    /// reverts if the core refuses; a reload follows once no toggle is pending.
+    fn toggle_rule(&mut self, uuid: String, cx: &mut Context<Self>) {
+        if !self.ready || self.toggling.contains_key(&uuid) {
+            return;
+        }
+        let Some(rule) = self.rules.iter().find(|r| r.toggle_id() == Some(uuid.as_str())) else {
+            return;
+        };
+        let previous = rule.is_disabled();
+        self.toggling.insert(uuid.clone(), !previous);
+        apply_pending(&mut self.rules, &self.toggling);
+        let ep = Endpoint::current(cx);
+        let epoch = self.epoch;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = clash::toggle_rule(ep, &uuid).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.epoch != epoch {
+                    return;
+                }
+                p.toggling.remove(&uuid);
+                if let Err(e) = result {
+                    set_disabled(&mut p.rules, &uuid, previous);
+                    toast::error(cx, format!("切换规则失败：{}", e.reason()));
+                }
+                cx.notify();
+                if p.toggling.is_empty() {
+                    p.load(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn chain<'a>(&'a self, outbound: &'a str) -> Vec<&'a str> {
         let mut chain = vec![outbound];
         let mut current = outbound;
@@ -457,5 +497,46 @@ impl Rules {
             current = next;
         }
         chain
+    }
+}
+
+fn set_disabled(rules: &mut [Rule], uuid: &str, disabled: bool) {
+    for rule in rules.iter_mut().filter(|r| r.toggle_id() == Some(uuid)) {
+        rule.disabled = Some(disabled);
+    }
+}
+
+/// Keeps optimistic toggles visible when a refresh started before them lands.
+fn apply_pending(rules: &mut [Rule], pending: &HashMap<String, bool>) {
+    for (uuid, disabled) in pending {
+        set_disabled(rules, uuid, *disabled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(uuid: Option<&str>, disabled: Option<bool>) -> Rule {
+        Rule {
+            kind: "DomainSuffix".into(),
+            payload: "a.com".into(),
+            proxy: "DIRECT".into(),
+            uuid: uuid.map(Into::into),
+            disabled,
+            ..Rule::default()
+        }
+    }
+
+    #[test]
+    fn pending_toggles_survive_refresh() {
+        let mut rules = vec![rule(Some("a"), Some(false)), rule(Some("b"), None), rule(None, None)];
+        let pending = HashMap::from([("a".to_owned(), true)]);
+        apply_pending(&mut rules, &pending);
+        assert!(rules[0].is_disabled());
+        assert!(!rules[1].is_disabled());
+        set_disabled(&mut rules, "a", false);
+        assert!(!rules[0].is_disabled());
+        assert_eq!(rules[2].disabled, None);
     }
 }

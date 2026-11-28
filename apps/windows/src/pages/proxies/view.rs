@@ -375,7 +375,8 @@ impl Proxies {
         let test_name = name.to_string();
         let test_nodes = names.to_vec();
         let test_url = url.clone();
-        let testing = self.testing_groups.contains_key(name);
+        let progress = self.batch_progress(name);
+        let testing = progress.is_some();
         let editable = manual(group);
         let edit = self.edit.as_ref().filter(|e| e.group == name);
         let sort_click = cx.entity().downgrade();
@@ -455,7 +456,10 @@ impl Proxies {
                 ui::btn("proxy-test-group")
                     .primary()
                     .icon("zap")
-                    .label(if testing { "测速中…" } else { "测速" })
+                    .label(match progress {
+                        Some((done, total)) => format!("测速中 {done}/{total}"),
+                        None => "测速".into(),
+                    })
                     .disabled(testing || !self.queue_restored || names.is_empty())
                     .on_click(cx.listener(move |p, _, _, cx| {
                         p.test(
@@ -803,8 +807,10 @@ impl Proxies {
         let accent = t.accent;
         motion::toggle(card, spring_id, selected, move |d, ph| {
             let k = ph.0.clamp(0., 1.);
+            // A node being measured keeps an accent outline until its result lands.
+            let edge = if testing { k.max(0.6) } else { k };
             d.bg(parts::blend(base, chosen, k))
-                .border_color(parts::blend(line, accent, k))
+                .border_color(parts::blend(line, accent, edge))
         })
         .into_any_element()
     }

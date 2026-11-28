@@ -15,6 +15,26 @@ use crate::{
     },
 };
 
+/// Batch keys for provider checks carry a prefix no group name can contain,
+/// so a provider and a group that share a name keep separate progress.
+const PROVIDER_BATCH: &str = "\u{1}provider:";
+
+pub(super) fn provider_batch(provider: &str) -> String {
+    format!("{PROVIDER_BATCH}{provider}")
+}
+
+fn batch_label(batch: &str) -> &str {
+    batch.strip_prefix(PROVIDER_BATCH).unwrap_or(batch)
+}
+
+/// A running group or provider test. Finished jobs leave the pending queue,
+/// so progress is `total` minus the jobs of this batch still queued.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Batch {
+    pub total: usize,
+    pub failed: usize,
+}
+
 pub(super) fn endpoint_key(cx: &App, ep: &Endpoint) -> String {
     appcfg::with(cx, |c| {
         measurements::endpoint_key(&c.active_api().id, &ep.url, &ep.secret)
@@ -67,6 +87,33 @@ impl Proxies {
         }
         self.pump_tests(cx);
         cx.notify();
+    }
+
+    /// `(done, total)` for a running group (or `provider_batch`) test.
+    pub(super) fn batch_progress(&self, batch: &str) -> Option<(usize, usize)> {
+        let total = self.testing_groups.get(batch)?.total;
+        let left = self.measurements.get(&self.endpoint).map_or(0, |data| {
+            data.pending
+                .iter()
+                .filter(|job| job.batch.as_deref() == Some(batch))
+                .count()
+        });
+        Some((total.saturating_sub(left), total))
+    }
+
+    fn batch_has(&self, batch: &str, name: &str) -> bool {
+        match batch.strip_prefix(PROVIDER_BATCH) {
+            Some(provider) => match self.providers.iter().find(|p| p.name == provider) {
+                Some(provider) => provider.proxies.iter().any(|node| node.name == name),
+                // Providers may not have loaded yet; the node check still applies.
+                None => self.providers.is_empty(),
+            },
+            None => self
+                .proxies
+                .get(batch)
+                .and_then(|p| p.all.as_ref())
+                .is_some_and(|nodes| nodes.iter().any(|node| node == name)),
+        }
     }
 
     pub(super) fn is_testing(&self, name: &str, url: &str) -> bool {
@@ -170,12 +217,7 @@ impl Proxies {
             .filter(|job| {
                 known(&job.name)
                     && job.ipv6_target.as_deref().is_none_or(known)
-                    && job.batch.as_ref().is_none_or(|group| {
-                        self.proxies
-                            .get(group)
-                            .and_then(|p| p.all.as_ref())
-                            .is_some_and(|nodes| nodes.contains(&job.name))
-                    })
+                    && job.batch.as_ref().is_none_or(|batch| self.batch_has(batch, &job.name))
                     && keys.insert(job.key())
             })
             .cloned()
@@ -241,12 +283,12 @@ impl Proxies {
                             );
                             p.measurements.save();
                             if let Some(reason) = reason {
-                                if let Some(failed) = job
+                                if let Some(batch) = job
                                     .batch
                                     .as_ref()
                                     .and_then(|group| p.testing_groups.get_mut(group))
                                 {
-                                    *failed += 1;
+                                    batch.failed += 1;
                                 } else {
                                     toast::error(
                                         cx,
@@ -305,8 +347,11 @@ impl Proxies {
                     .any(|job| job.batch.as_deref() == Some(group))
             })
         {
-            if let Some(failed) = self.testing_groups.remove(group).filter(|n| *n > 0) {
-                toast::error(cx, format!("「{group}」有 {failed} 个节点测速失败"));
+            if let Some(batch) = self.testing_groups.remove(group).filter(|b| b.failed > 0) {
+                toast::error(
+                    cx,
+                    format!("「{}」有 {} 个节点测速失败", batch_label(group), batch.failed),
+                );
             }
             self.release_order(group);
         }
@@ -315,7 +360,13 @@ impl Proxies {
 
     fn start_batch(&mut self, group: &str, cx: &App) {
         self.freeze_order(group, cx);
-        self.testing_groups.insert(group.into(), 0);
+        let total = self.measurements.get(&self.endpoint).map_or(0, |data| {
+            data.pending
+                .iter()
+                .filter(|job| job.batch.as_deref() == Some(group))
+                .count()
+        });
+        self.testing_groups.insert(group.into(), Batch { total, failed: 0 });
     }
 
     fn freeze_order(&mut self, group: &str, cx: &App) {

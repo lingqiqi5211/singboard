@@ -195,6 +195,10 @@ fn handle(visible: bool, ev: &CoreEvent, cx: &mut Context<Lifecycle>) {
             }
         }
         CoreEvent::Visibility(v) => {
+            if *v {
+                // The status poll slows down while hidden; catch up on show.
+                super::service::entity(cx).update(cx, |s, cx| s.refresh(cx));
+            }
             let running = core_running(cx);
             t.update(cx, |t, cx| {
                 if *v {

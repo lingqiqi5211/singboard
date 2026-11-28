@@ -1,11 +1,17 @@
 //! Windows service state (port of `stores/service.ts` + `coreControl.ts`).
-//! Polls `service_status` every second and exposes start/stop/restart.
+//! Polls `service_status` every second (every few seconds while the window is
+//! hidden or minimized) and exposes start/stop/restart.
 
 use std::time::Duration;
 
 use gpui::{App, AppContext, Context, Entity, Global, SharedString, Task};
 
 use crate::backend;
+
+const POLL: Duration = Duration::from_secs(1);
+/// Nothing on screen needs per-second state while the window is hidden; the
+/// tray and lifecycle events can wait a little. Showing the window polls at once.
+const HIDDEN_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreState {
@@ -40,11 +46,13 @@ pub struct ServiceStatus {
     pub uptime_seconds: Option<u64>,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: Option<u64>,
+    /// Set while the service is stopped after the core exited abnormally.
+    pub exit_code: Option<u32>,
 }
 
 impl Default for ServiceStatus {
     fn default() -> Self {
-        Self { state: CoreState::Unknown, pid: None, uptime_seconds: None, cpu_percent: None, memory_bytes: None }
+        Self { state: CoreState::Unknown, pid: None, uptime_seconds: None, cpu_percent: None, memory_bytes: None, exit_code: None }
     }
 }
 
@@ -64,6 +72,8 @@ pub struct Service {
     pub ready: bool,
     /// UI action in flight (from this window).
     pub busy: Option<Busy>,
+    /// Exit code and diagnosis of the last abnormal core exit, while it is shown.
+    pub failure: Option<(u32, String)>,
     polling: bool,
     generation: u64,
     _loop: Option<Task<()>>,
@@ -83,7 +93,25 @@ impl Service {
         }
     }
 
-    fn apply(&mut self, s: ServiceStatus) {
+    fn apply(&mut self, s: ServiceStatus, cx: &mut Context<Self>) {
+        match s.exit_code {
+            Some(code) if self.failure.as_ref().is_none_or(|(c, _)| *c != code) => {
+                self.failure = Some((code, format!("服务退出码 {code}")));
+                cx.spawn(async move |this, cx| {
+                    let detail = backend::service_failure_detail(code).await;
+                    let _ = this.update(cx, |s, cx| {
+                        if let Some((_, text)) = s.failure.as_mut().filter(|(c, _)| *c == code) {
+                            *text = detail;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            Some(_) => {}
+            None if s.state != CoreState::Unknown => self.failure = None,
+            None => {}
+        }
         if let Some(c) = s.cpu_percent {
             self.cpu_history.push(c);
             if self.cpu_history.len() > 60 {
@@ -117,7 +145,7 @@ impl Service {
                     return;
                 }
                 s.polling = false;
-                s.apply(r.unwrap_or_default());
+                s.apply(r.unwrap_or_default(), cx);
                 cx.notify();
             });
         })
@@ -138,17 +166,23 @@ impl Global for ServiceStore {}
 pub fn init(cx: &mut App) {
     let e = cx.new(|cx: &mut Context<Service>| {
         let lp = cx.spawn(async move |this, cx| {
-            // Component sync first (may raise UAC), then poll every second.
-            match backend::service_component_sync().await {
-                Ok(_) => {}
-                Err(e) if super::clash::is_elevation_cancelled(&e) => {}
-                Err(e) => log::warn!("service component sync failed: {e}"),
+            // Component sync first (may raise UAC), then poll every second. Debug builds embed a
+            // locally built helper, so they skip it unless SINGBOARD_DEV_COMPONENT_SYNC is set.
+            if !cfg!(debug_assertions) || std::env::var_os("SINGBOARD_DEV_COMPONENT_SYNC").is_some() {
+                match backend::service_component_sync().await {
+                    Ok(_) => {}
+                    Err(e) if super::clash::is_elevation_cancelled(&e) => {}
+                    Err(e) => log::warn!("service component sync failed: {e}"),
+                }
             }
             loop {
-                if this.update(cx, |s, cx| s.poll(cx)).is_err() {
+                let Ok(hidden) = this.update(cx, |s, cx| {
+                    s.poll(cx);
+                    window_hidden(cx)
+                }) else {
                     break;
-                }
-                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                };
+                cx.background_executor().timer(if hidden { HIDDEN_POLL } else { POLL }).await;
             }
         });
         Service {
@@ -158,6 +192,7 @@ pub fn init(cx: &mut App) {
             cpu_history: vec![0.; 60],
             ready: false,
             busy: None,
+            failure: None,
             polling: false,
             generation: 0,
             _loop: Some(lp),
@@ -168,6 +203,11 @@ pub fn init(cx: &mut App) {
 
 pub fn entity(cx: &App) -> Entity<Service> {
     cx.global::<ServiceStore>().0.clone()
+}
+
+fn window_hidden(cx: &App) -> bool {
+    cx.try_global::<super::lifecycle::LifecycleStore>()
+        .is_some_and(|store| !store.0.read(cx).visible)
 }
 
 pub fn status(cx: &App) -> ServiceStatus {
@@ -232,6 +272,7 @@ pub fn start_core(cx: &mut App) -> Task<Result<(), String>> {
         return Task::ready(Ok(()));
     }
     let cfg = super::appcfg::get(cx);
+    let endpoint = super::clash::Endpoint::current(cx);
     cx.spawn(async move |cx| {
         let r = async {
             prepare_core_start(cfg).await?;
@@ -243,6 +284,9 @@ pub fn start_core(cx: &mut App) -> Task<Result<(), String>> {
             let _ = cx.update(|cx| super::configops::record_loaded_config(cx));
         }
         finish(cx);
+        if r.is_ok() {
+            confirm_api_ready(endpoint, cx).await;
+        }
         r
     })
 }
@@ -252,6 +296,7 @@ pub fn restart_core(cx: &mut App) -> Task<Result<(), String>> {
         return Task::ready(Ok(()));
     }
     let cfg = super::appcfg::get(cx);
+    let endpoint = super::clash::Endpoint::current(cx);
     cx.spawn(async move |cx| {
         let r = async {
             prepare_core_start(cfg).await?;
@@ -263,8 +308,20 @@ pub fn restart_core(cx: &mut App) -> Task<Result<(), String>> {
             let _ = cx.update(|cx| super::configops::record_loaded_config(cx));
         }
         finish(cx);
+        if r.is_ok() {
+            confirm_api_ready(endpoint, cx).await;
+        }
         r
     })
+}
+
+/// After a successful start, tells whether the Clash API answers (a few short probes).
+async fn confirm_api_ready(endpoint: super::clash::Endpoint, cx: &mut gpui::AsyncApp) {
+    let result = backend::service_wait_api_ready(endpoint.url, endpoint.secret).await;
+    let _ = cx.update(|cx| match result {
+        Ok(version) => super::toast::info(cx, format!("核心已启动，API 已连接 · {version}")),
+        Err(e) => super::toast::error_for(cx, e, 6000),
+    });
 }
 
 pub fn stop_core(cx: &mut App) -> Task<Result<(), String>> {

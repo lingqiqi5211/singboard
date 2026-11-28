@@ -66,12 +66,6 @@ struct UrlEdit {
     error: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ProviderAction {
-    Check,
-    Update,
-}
-
 struct Proxies {
     proxies: HashMap<String, Proxy>,
     providers: Vec<ProxyProvider>,
@@ -92,7 +86,7 @@ struct Proxies {
     endpoint: String,
     measurements: Cache,
     queue_restored: bool,
-    testing_groups: HashMap<String, usize>,
+    testing_groups: HashMap<String, testing::Batch>,
     running_jobs: HashSet<JobKey>,
     frozen_orders: HashMap<String, Vec<String>>,
     detail_group: Option<String>,
@@ -661,12 +655,25 @@ impl Proxies {
         cx.notify();
     }
 
-    fn provider_action(
-        &mut self,
-        names: Vec<String>,
-        action: ProviderAction,
-        cx: &mut Context<Self>,
-    ) {
+    /// Tests each node of the given providers through the regular queue with the
+    /// provider's test URL, so results stream in node by node with progress
+    /// instead of waiting for the core's provider health check to finish.
+    fn check_providers(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        for name in names {
+            let Some(provider) = self.providers.iter().find(|p| p.name == name) else {
+                continue;
+            };
+            let url = provider
+                .test_url
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.url(&name, cx));
+            let nodes = provider.proxies.iter().map(|n| n.name.clone()).collect();
+            self.test(Some(testing::provider_batch(&name)), nodes, url, cx);
+        }
+    }
+
+    fn update_providers(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
         if !self.ready || self.loading {
             return;
         }
@@ -685,12 +692,7 @@ impl Proxies {
                 .map(|name| {
                     let ep = ep.clone();
                     async move {
-                        let result = match action {
-                            ProviderAction::Check => {
-                                clash::healthcheck_proxy_provider(ep, &name).await
-                            }
-                            ProviderAction::Update => clash::update_proxy_provider(ep, &name).await,
-                        };
+                        let result = clash::update_proxy_provider(ep, &name).await;
                         (name, result)
                     }
                 })
@@ -703,12 +705,7 @@ impl Proxies {
                         }
                         p.provider_work.remove(&name);
                         if let Err(e) = result {
-                            let label = if action == ProviderAction::Check {
-                                "健康检查"
-                            } else {
-                                "更新"
-                            };
-                            toast::error(cx, format!("「{name}」{label}失败：{}", e.reason()));
+                            toast::error(cx, format!("「{name}」更新失败：{}", e.reason()));
                         }
                         p.load(cx);
                         cx.notify();

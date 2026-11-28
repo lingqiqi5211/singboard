@@ -167,9 +167,34 @@ impl Rules {
         rule: Option<&Rule>,
         hit: Option<usize>,
         narrow: bool,
+        toggles: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tk(cx);
+        let disabled = rule.is_some_and(Rule::is_disabled);
+        let toggle = rule.and_then(Rule::toggle_id).map(|uuid| {
+            let busy = self.toggling.contains_key(uuid);
+            let uuid = uuid.to_owned();
+            let view = cx.entity().downgrade();
+            let tip = if disabled {
+                "已临时禁用，重启核心或重载配置后恢复。点击重新启用"
+            } else {
+                "临时禁用此规则"
+            };
+            ui::switch(
+                ("rule-toggle", index),
+                !disabled,
+                move |_, _, cx| {
+                    let _ = view.update(cx, |p, cx| p.toggle_rule(uuid.clone(), cx));
+                },
+                cx,
+            )
+            .when(busy || !self.ready, |d| d.opacity(0.5).cursor_default())
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+            })
+            .into_any_element()
+        });
         let (outbound, chain, condition) = match rule {
             Some(rule) => {
                 let (target, _) = probe::action(&rule.proxy);
@@ -216,9 +241,10 @@ impl Rules {
             // The panel clips to a rectangle; round edge rows to its 14px radius minus border.
             .when(index == 0, |d| d.rounded_t(px(13.)))
             .when(rule.is_none(), |d| d.rounded_b(px(13.)))
-            .when(passed, |d| d.opacity(0.65))
+            .when(passed && !disabled, |d| d.opacity(0.65))
             .child(
                 ui::mono(div())
+                    .when(disabled, |d| d.opacity(0.45))
                     .w(px(30.))
                     .flex_none()
                     .text_center()
@@ -230,9 +256,17 @@ impl Rules {
                         "兜底".into()
                     }),
             )
-            .child(condition.flex_1().min_w_0())
+            .child(
+                condition
+                    .when(disabled, |d| {
+                        d.opacity(0.45).child(ui::tag("已禁用", t.warn, cx))
+                    })
+                    .flex_1()
+                    .min_w_0(),
+            )
             .child(
                 ui::row()
+                    .when(disabled, |d| d.opacity(0.45))
                     .gap(px(10.))
                     .w(px(if narrow { 120. } else { 170. }))
                     .flex_none()
@@ -258,6 +292,11 @@ impl Rules {
                             }),
                     ),
             )
+            // Only cores that report rule uuids can toggle; keep the column
+            // aligned with a spacer on rows that have no handle.
+            .when(toggles, |d| {
+                d.child(toggle.unwrap_or_else(|| div().w(px(36.)).flex_none().into_any_element()))
+            })
             .into_any_element()
     }
 
@@ -622,7 +661,7 @@ impl Render for Rules {
         let mut hit = None;
         if target && !self.probe.pending && self.error.is_none() && self.loaded {
             for (i, rule) in self.rules.iter().enumerate() {
-                if !probe::action(&rule.proxy).1 {
+                if rule.is_disabled() || !probe::action(&rule.proxy).1 {
                     continue;
                 }
                 match probe::matches(rule, &self.query, &self.probe.providers) {
@@ -657,6 +696,7 @@ impl Render for Rules {
                 || self.final_outbound.to_lowercase().contains(&self.query)
                 || "其余流量 final".contains(&self.query));
         let show_empty = listed.is_empty() && !show_final;
+        let toggles = self.rules.iter().any(|rule| rule.toggle_id().is_some());
         let main =
             ui::col()
                 .id("rules-main-scroll")
@@ -747,10 +787,17 @@ impl Render for Rules {
                             .flex()
                             .flex_col()
                             .children(listed.iter().map(|(idx, rule)| {
-                                self.rule_row(*idx, Some(rule), hit, narrow, cx)
+                                self.rule_row(*idx, Some(rule), hit, narrow, toggles, cx)
                             }))
                             .when(show_final, |d| {
-                                d.child(self.rule_row(self.rules.len(), None, hit, narrow, cx))
+                                d.child(self.rule_row(
+                                    self.rules.len(),
+                                    None,
+                                    hit,
+                                    narrow,
+                                    toggles,
+                                    cx,
+                                ))
                             }),
                     )
                 });
