@@ -2,15 +2,11 @@ use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::Emitter;
 use tauri::Manager;
+use singboard_core::{autolaunch, launch};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 static LAUNCHED_HIDDEN: AtomicBool = AtomicBool::new(false);
-
-const AUTO_LAUNCH_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const AUTO_LAUNCH_NAME: &str = "singboard";
-const AUTO_LAUNCH_APPROVED_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 #[tauri::command]
 fn set_close_to_tray(enabled: bool) {
@@ -22,79 +18,14 @@ fn is_launched_hidden() -> bool {
     LAUNCHED_HIDDEN.load(Ordering::Relaxed)
 }
 
-fn auto_launch_command() -> Result<String, String> {
-    let exe = env::current_exe().map_err(|e| format!("获取程序路径失败: {}", e))?;
-    Ok(format!("\"{}\" --hidden", exe.display()))
-}
-
-fn registered_auto_launch() -> Option<String> {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey(AUTO_LAUNCH_KEY)
-        .and_then(|key| key.get_value::<String, _>(AUTO_LAUNCH_NAME))
-        .ok()
-}
-
-fn auto_launch_disabled_by_system() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey(AUTO_LAUNCH_APPROVED_KEY)
-        .and_then(|key| key.get_raw_value(AUTO_LAUNCH_NAME))
-        .is_ok_and(|value| value.bytes.first().is_some_and(|flag| flag & 1 == 1))
-}
-
-fn clear_auto_launch_approval() {
-    if let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .create_subkey(AUTO_LAUNCH_APPROVED_KEY)
-    {
-        let _ = key.delete_value(AUTO_LAUNCH_NAME);
-    }
-}
-
-fn write_auto_launch(command: &str) -> Result<(), String> {
-    let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .create_subkey(AUTO_LAUNCH_KEY)
-        .map_err(|e| format!("打开注册表失败: {}", e))?;
-    key.set_value(AUTO_LAUNCH_NAME, &command)
-        .map_err(|e| format!("写入注册表失败: {}", e))
-}
-
-fn repair_auto_launch_path() {
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let (Some(registered), Ok(expected)) = (registered_auto_launch(), auto_launch_command())
-    else {
-        return;
-    };
-    if !registered.eq_ignore_ascii_case(&expected) {
-        let _ = write_auto_launch(&expected);
-    }
-}
-
 #[tauri::command]
 fn get_auto_launch() -> bool {
-    let (Some(registered), Ok(expected)) = (registered_auto_launch(), auto_launch_command())
-    else {
-        return false;
-    };
-    registered.eq_ignore_ascii_case(&expected) && !auto_launch_disabled_by_system()
+    autolaunch::get_auto_launch()
 }
 
 #[tauri::command]
 fn set_auto_launch(enabled: bool) -> Result<(), String> {
-    if enabled {
-        write_auto_launch(&auto_launch_command()?)?;
-    } else {
-        let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .create_subkey(AUTO_LAUNCH_KEY)
-            .map_err(|e| format!("打开注册表失败: {}", e))?;
-        if let Err(e) = key.delete_value(AUTO_LAUNCH_NAME) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("删除注册表值失败: {}", e));
-            }
-        }
-    }
-    clear_auto_launch_approval();
-    Ok(())
+    autolaunch::set_auto_launch(enabled)
 }
 
 #[tauri::command]
@@ -107,20 +38,11 @@ fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-fn supports_mica() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-        .and_then(|key| key.get_value::<String, _>("CurrentBuildNumber"))
-        .ok()
-        .and_then(|build| build.trim().parse::<u32>().ok())
-        .is_some_and(|build| build >= 22000)
-}
-
 #[tauri::command]
 fn set_window_material(window: tauri::WebviewWindow, dark: bool) -> bool {
     use tauri::window::{Effect, EffectsBuilder};
 
-    if !supports_mica() {
+    if !singboard_core::system::supports_mica() {
         let _ = window.set_effects(None);
         return false;
     }
@@ -137,12 +59,9 @@ fn set_window_material(window: tauri::WebviewWindow, dark: bool) -> bool {
 pub fn main() {
     let args: Vec<String> = env::args().collect();
 
-    // No GUI, tray or single-instance plugin in the elevated management child.
-    if args.get(1).map(String::as_str) == Some(crate::service::elevation::ADMIN_FLAG) {
-        let result = match (args.get(2), args.get(3).and_then(|p| p.parse().ok())) {
-            (Some(pipe), Some(pid)) => crate::service::elevation::run_child(pipe, pid),
-            _ => Err("管理入口参数无效".to_string()),
-        };
+    // Elevated management child, service host and update coordinator: no GUI,
+    // tray or single-instance plugin (single-instance would kill this process).
+    if let Some(result) = launch::dispatch(&args, crate::core_ctx::EMBEDDED_HELPER) {
         if let Err(e) = result {
             eprintln!("{e}");
             std::process::exit(1);
@@ -150,50 +69,12 @@ pub fn main() {
         return;
     }
 
-    if args.len() > 1 && args[1] == "service" {
-        if let Err(e) = singboard_service::wrapper::run_service(singboard_service::SERVICE_NAME) {
-            eprintln!("Service error: {}", e);
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    // Must return before run_gui(): single-instance would kill this process.
-    if args.len() > 1 && args[1] == crate::commands::self_update::APPLY_UPDATE_FLAG {
-        let Some(target) = args.get(2).map(std::path::PathBuf::from) else {
-            eprintln!("--apply-update requires <target> <pid>");
-            std::process::exit(1);
-        };
-        let pid: u32 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(0);
-
-        let source = args
-            .get(4)
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| env::current_exe().expect("updater path"));
-        let data_dir = args
-            .get(5)
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(env::var_os("APPDATA").unwrap_or_default())
-                    .join("singboard")
-            });
-        let result = crate::commands::self_update::run_apply_update(
-            &target, pid, &source, &data_dir,
-        );
-        let launched = crate::commands::self_update::launch_panel(&target);
-        if let Err(e) = result.and(launched) {
-            eprintln!("Update error: {}", e);
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    if args.iter().any(|a| a == "--hidden") {
+    if args.iter().any(|a| a == launch::HIDDEN_FLAG) {
         LAUNCHED_HIDDEN.store(true, Ordering::Relaxed);
     }
 
-    crate::commands::self_update::cleanup_staging();
-    repair_auto_launch_path();
+    launch::cleanup_staging();
+    autolaunch::repair_auto_launch_path();
 
     run_gui();
 }

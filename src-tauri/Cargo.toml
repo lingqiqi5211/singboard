@@ -1,5 +1,5 @@
 [workspace]
-members = ["service-host"]
+members = ["service-host", "desktop", "core"]
 
 [package]
 name = "singboard"
@@ -23,6 +23,7 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["process", "rt-multi-thread", "time", "sync", "fs", "io-util", "net"] }
+singboard-core = { path = "core" }
 log = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 flate2 = "1"

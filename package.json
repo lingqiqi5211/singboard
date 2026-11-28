@@ -5,6 +5,8 @@
   "packageManager": "pnpm@11.20.0",
   "scripts": {
     "dev": "vite",
+    "desktop:dev": "powershell -NoProfile -ExecutionPolicy Bypass -File src-tauri/scripts/build-desktop.ps1 -Dev",
+    "desktop:build": "powershell -NoProfile -ExecutionPolicy Bypass -File src-tauri/scripts/build-desktop.ps1",
     "build": "vue-tsc --noEmit && vite build",
     "test": "vitest run && pnpm test:android && pnpm test:browser",
     "test:android": "vitest run --config vitest.android.config.ts",

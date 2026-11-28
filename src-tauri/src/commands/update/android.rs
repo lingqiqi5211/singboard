@@ -5,35 +5,16 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tauri::Manager;
 
-use crate::root::{self, SERVICE_HOME, quote};
-
-use super::{
+use singboard_core::update::{
     CORE_PROGRESS_EVENT, CoreAssetFormat, CoreUpdateResult, STAGED_MANIFEST, StagedCore,
     UPDATE_LOCK, apply_mirror, core_asset_hash, download_asset, emit_progress, staged_matches,
     verify_archive,
 };
 
+use crate::core_ctx::TauriProgress;
+use crate::root::{self, SERVICE_HOME, quote};
+
 const CORE_BIN_NAME: &str = "sing-box";
-
-fn arch_names() -> Result<&'static [&'static str], String> {
-    match std::env::consts::ARCH {
-        "aarch64" => Ok(&["arm64", "arm64-v8a"]),
-        "arm" => Ok(&["arm", "armv7", "armeabi-v7a"]),
-        "x86_64" => Ok(&["amd64", "x86_64"]),
-        "x86" => Ok(&["386", "x86"]),
-        other => Err(format!("不支持的 CPU 架构: {}", other)),
-    }
-}
-
-pub(super) fn asset_suffixes(asset_format: Option<CoreAssetFormat>) -> Result<Vec<String>, String> {
-    if asset_format.is_some_and(|format| format != CoreAssetFormat::TarGz) {
-        return Err("Android 核心更新仅支持 Android tar.gz 资产".into());
-    }
-    Ok(arch_names()?
-        .iter()
-        .map(|arch| format!("-android-{arch}.tar.gz"))
-        .collect())
-}
 
 fn staging_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -104,8 +85,9 @@ async fn download_and_extract(
     let _ = std::fs::remove_dir_all(staging);
     std::fs::create_dir_all(staging).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let archive = staging.join("core.tar.gz");
+    let progress = TauriProgress(app.clone());
     download_asset(
-        app,
+        &progress,
         CORE_PROGRESS_EVENT,
         &apply_mirror(mirror, asset_url),
         asset_size,
@@ -113,7 +95,7 @@ async fn download_and_extract(
     )
     .await?;
 
-    emit_progress(app, CORE_PROGRESS_EVENT, "extract", 0, 0);
+    emit_progress(&progress, CORE_PROGRESS_EVENT, "extract", 0, 0);
     let staging = staging.to_path_buf();
     let asset_url = asset_url.to_string();
     let asset_digest = asset_digest.to_string();
@@ -272,7 +254,7 @@ pub async fn perform_core_update(
         .map_err(cleanup)?;
     }
 
-    emit_progress(&app, CORE_PROGRESS_EVENT, "replace", 0, 0);
+    emit_progress(&TauriProgress(app.clone()), CORE_PROGRESS_EVENT, "replace", 0, 0);
     let staged = staging.join("files").join(CORE_BIN_NAME);
     let result = swap_core(&staged, &target).await;
     let _ = std::fs::remove_dir_all(&staging);

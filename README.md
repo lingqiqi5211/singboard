@@ -2,17 +2,18 @@
 
 This fork tracks [Yuu518/singboard](https://github.com/Yuu518/singboard) and publishes builds at [lingqiqi5211/singboard Releases](https://github.com/lingqiqi5211/singboard/releases). Windows retains the personal sing-box-p update source, editor reload fixes, and topology redraw optimization.
 
-`Singboard` is a sing-box dashboard built with `Tauri 2 + Vue 3`. One codebase ships two apps:
+`Singboard` is a sing-box dashboard with a native Rust/GPUI interface on Windows and a Tauri 2/Vue 3 interface on Android.
 
 - **Windows panel**: Clash API visualization, config profile management, Windows service control, and core/panel updates.
 - **Android app**: a remote panel for any reachable Clash API, which can also run a local core on rooted devices.
 
-The Overview, Proxies, Connections, Logs and Rules pages are shared between both platforms, so improvements reach both. Android keeps its own glass cards, touch sizes and bottom-nav layout.
+The two apps use the same Clash API and share Rust backend code. Android has its own touch layout and bottom navigation.
 
 ## Windows features
 
 - **Window**
-  - Frameless glass window with a Mica backdrop on Windows 11
+  - Rounded desktop controls, a custom title bar, five theme presets and an optional Mica backdrop on Windows 11
+  - Press `Ctrl+1` through `Ctrl+7` to navigate or `Ctrl+K` to search pages, actions and proxy nodes
   - Remembers window size and position; only one instance can run
   - Optional close to tray. The tray menu can open the panel, start, stop or restart the service, and quit
   - Optional launch at startup; the panel starts hidden in the tray
@@ -31,7 +32,7 @@ The Overview, Proxies, Connections, Logs and Rules pages are shared between both
     - Direct and proxied exit IPs, which can be hidden
     - Latency to common sites
   - Connection topology:
-    - Sankey chart, or a list view
+    - Ranked traffic bars
     - Grouped by outbound or by rule
     - Updates can be paused
 - **Proxies**
@@ -74,7 +75,7 @@ The Overview, Proxies, Connections, Logs and Rules pages are shared between both
   - Every remote update and every switch of the active profile is validated with `sing-box check` first. A failed update keeps the existing config
   - Every write keeps a `.bak`, so the previous version is one click away
   - Editor:
-    - CodeMirror, editing the whole file or one top-level module at a time
+    - Native JSONC editor for the whole file or one top-level module at a time
     - Keeps JSONC comments, with batch comment and uncomment
     - Undo and redo, format, validate, save (`Ctrl+S`)
     - Warns about unsaved changes
@@ -92,7 +93,7 @@ The Overview, Proxies, Connections, Logs and Rules pages are shared between both
     - Resolvers: system DNS, presets, or a custom server
     - Optional IP location lookup
   - Appearance:
-    - Theme: follow system, light or dark
+    - Graphite, midnight, forest, light and warm presets with independent accent colors and system appearance support
     - Glass tint slider, from clear to tinted
     - Custom wallpaper with an image editor (crop, rotate, mirror)
   - Core updates:
@@ -167,8 +168,9 @@ Each time the app starts the core, it rewrites the service script with the detec
 
 ## Tech Stack
 
-- Frontend: `Vue 3`, `TypeScript`, `Vite`, `TailwindCSS`, `DaisyUI`, `ECharts`, `CodeMirror 6`
-- Backend: `Rust`, `Tauri 2`
+- Windows UI: Rust, GPUI and gpui-component
+- Android frontend: `Vue 3`, `TypeScript`, `Vite`, `TailwindCSS`, `DaisyUI`, `ECharts`, `CodeMirror 6`
+- Backend: shared Rust crate, with Tauri 2 command bindings for Android
 - Platforms: `Windows` (with Windows Service integration) and `Android` (remote panel, plus root mode)
 
 ## Requirements
@@ -177,7 +179,6 @@ Each time the app starts the core, it rewrites the service script with the detec
 - `pnpm`
 - Rust stable (recommended via `rustup`)
 - Windows C++ Build Tools (MSVC)
-- WebView2 Runtime
 - For Android:
   - JDK 17+
   - Android SDK with platform 36 and build-tools 36
@@ -202,7 +203,7 @@ pnpm dev
 Run desktop app in development mode:
 
 ```bash
-pnpm tauri dev
+pnpm desktop:dev
 ```
 
 Run the Android app on a connected device or emulator:
@@ -211,7 +212,7 @@ Run the Android app on a connected device or emulator:
 pnpm tauri android dev
 ```
 
-The platform is fixed at build time. The Tauri CLI sets `TAURI_ENV_PLATFORM`, and the frontend only bundles the code for that platform.
+For Vue builds, the Tauri CLI sets `TAURI_ENV_PLATFORM` to select the frontend platform. The Windows GPUI executable builds directly with Cargo.
 
 - Shared logic (API, stores, bridges, utilities) and the shared pages live in `src/`.
 - The Android shell, the Settings page, and Android-only components live in `src/android/`.
@@ -235,7 +236,7 @@ pnpm build
 Build desktop app:
 
 ```bash
-pnpm tauri build
+pnpm desktop:build
 ```
 
 Build Android APKs:
@@ -269,7 +270,7 @@ The Windows build produces one distributable file, `src-tauri/target/release/sin
   - Existing services are migrated through the startup elevation request.
   - A change in the service-host version also requests a component refresh.
 - **Building the helper**
-  - Both development and release panels embed the release helper. The Tauri hooks build the helper before compiling the panel.
+  - Both development and release panels embed the release helper. The desktop build script builds the helper before compiling the panel.
   - If you build Rust directly, first run `cargo build --release -p singboard-service` from `src-tauri/`.
   - Avoid `--workspace`: it can build the panel before the helper payload exists, and it can unify dependency features differently.
 
@@ -300,8 +301,9 @@ Android APKs are built only when all four `ANDROID_*` secrets are set. Without t
 ├─ src/                 # Vue frontend: shared logic and pages, Windows shell
 │  └─ android/          # Android shell, Settings page, components
 ├─ src-tauri/           # Rust + Tauri commands
-│  ├─ src/service/      # Windows service integration
-│  ├─ src/root/         # Android root shell
+│  ├─ desktop/          # Windows GPUI application
+│  ├─ core/             # Shared service, configuration, network and update code
+│  ├─ src/              # Tauri command bindings and Android integration
 │  ├─ service-host/     # Windows service host, embedded into singboard.exe
 │  ├─ scripts/          # Android service and boot scripts
 │  └─ gen/android/      # Android Gradle project
@@ -313,8 +315,8 @@ Android APKs are built only when all four `ANDROID_*` secrets are set. Without t
 ## Configuration and Data
 
 - **Default landing page**: `/proxies` on Windows, `/home` on Android
-- **App settings**: saved in localStorage. Custom wallpapers are saved in IndexedDB
-- **Windows WebView data**: `%LOCALAPPDATA%\singboard\EBWebView\`
+- **Android settings**: saved in localStorage. Custom wallpapers are saved in IndexedDB
+- **Windows settings**: `%APPDATA%\singboard\desktop.json` stores appearance and window preferences. `panel-config.json` stores profiles and API endpoints. On first launch, enter the Clash API secret from the old WebView panel in the setup wizard.
 - **Windows config files**: `%APPDATA%\singboard\` holds:
   - `running-config.json`, the configuration the core actually reads
   - `Remote Config\`, the downloaded remote profiles

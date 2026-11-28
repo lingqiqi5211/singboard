@@ -1,18 +1,20 @@
 use std::path::Path;
 
 use serde::Serialize;
+use singboard_core::ProgressEvent;
+use singboard_core::update::{
+    GhAsset, GhRelease, UPDATE_LOCK, digest_hash, download_asset_from, emit_progress,
+    github_get_with_token, is_newer, panel_download_urls, sha256_file, verify_digest,
+};
 use tauri::Manager;
 
-use super::update::{
-    GhRelease, UPDATE_LOCK, digest_hash, download_asset_from, emit_progress, github_get_with_token,
-    is_newer, panel_download_urls, sha256_file, verify_digest,
-};
+use crate::core_ctx::TauriProgress;
 
 const PANEL_REPO: &str = match option_env!("SINGBOARD_PANEL_UPDATE_REPO") {
     Some(repo) => repo,
     None => "lingqiqi5211/singboard",
 };
-const PROGRESS_EVENT: &str = "panel-update-progress";
+const PROGRESS_EVENT: ProgressEvent = ProgressEvent::Panel;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,7 +59,7 @@ async fn latest_panel_release(github_token: Option<&str>) -> Result<GhRelease, S
         .map_err(|e| format!("解析 GitHub API 响应失败: {}", e))
 }
 
-fn panel_asset(release: &GhRelease) -> Result<&super::update::GhAsset, String> {
+fn panel_asset(release: &GhRelease) -> Result<&GhAsset, String> {
     let candidates = asset_candidates()?;
     candidates
         .iter()
@@ -135,7 +137,7 @@ pub async fn perform_panel_update(
 
     let release = latest_panel_release(github_token.as_deref()).await?;
     let trusted_asset = panel_asset(&release)?;
-    super::update::validate_panel_update_asset(
+    singboard_core::update::validate_panel_update_asset(
         PANEL_REPO,
         trusted_asset,
         &asset_url,
@@ -163,13 +165,14 @@ pub async fn perform_panel_update(
         PANEL_REPO,
         &asset_url,
         Some(&trusted_asset.url),
-        super::update::github_token(token).is_some(),
+        singboard_core::update::github_token(token).is_some(),
     );
-    download_asset_from(&app, PROGRESS_EVENT, &urls, token, asset_size, &apk)
+    let progress = TauriProgress(app.clone());
+    download_asset_from(&progress, PROGRESS_EVENT, &urls, token, asset_size, &apk)
         .await
         .map_err(cleanup)?;
 
-    emit_progress(&app, PROGRESS_EVENT, "verify", 0, 0);
+    emit_progress(&progress, PROGRESS_EVENT, "verify", 0, 0);
     {
         let apk = apk.clone();
         tokio::task::spawn_blocking(move || verify_digest(&apk, &asset_digest, &mirror))
@@ -179,7 +182,7 @@ pub async fn perform_panel_update(
             .map_err(cleanup)?;
     }
 
-    emit_progress(&app, PROGRESS_EVENT, "replace", 0, 0);
+    emit_progress(&progress, PROGRESS_EVENT, "replace", 0, 0);
     crate::native::install_apk(&app, apk.to_string_lossy().into_owned())
 }
 

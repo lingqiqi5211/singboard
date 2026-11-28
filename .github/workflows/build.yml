@@ -57,37 +57,14 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.20.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Build the desktop library as an rlib only
-        shell: pwsh
-        working-directory: src-tauri
-        run: |
-          $manifest = Get-Content Cargo.toml -Raw
-          if ($manifest -notmatch '(?m)^crate-type = \[[^\]]*\]') { throw "crate-type not found in Cargo.toml" }
-          $manifest -replace '(?m)^crate-type = \[[^\]]*\]', 'crate-type = ["rlib"]' | Set-Content Cargo.toml -NoNewline
-          Select-String -Path Cargo.toml -Pattern '^crate-type'
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: src-tauri -> target
           cache-on-failure: true
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
 
       - name: Validate release tag and package version
         shell: pwsh
@@ -102,7 +79,7 @@ jobs:
           $metadataText = cargo metadata --locked --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
           $metadata = $metadataText | ConvertFrom-Json
-          $packageVersion = ($metadata.packages | Where-Object { $_.name -eq 'singboard' }).version
+          $packageVersion = ($metadata.packages | Where-Object { $_.name -eq 'singboard-desktop' }).version
           $version = $tag -replace '^v', ''
           if ($packageVersion -ne $version) { throw "Tag $tag does not match package version $packageVersion" }
           "APP_VERSION=$version" >> $env:GITHUB_ENV
@@ -142,25 +119,24 @@ jobs:
           & $env:SIGNTOOL sign /sha1 $env:CERT_THUMBPRINT /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com target/release/singboard-service.exe
           if ($LASTEXITCODE -ne 0) { throw "signing singboard-service.exe failed" }
 
-      - name: Build Tauri app
-        run: pnpm tauri build
+      - name: Build GPUI panel
+        run: ./src-tauri/scripts/build-desktop.ps1
 
       - name: Sign application
         if: env.CERT_THUMBPRINT != ''
         shell: pwsh
         run: |
           # The service host was signed before being embedded; fail loudly if
-          # the Tauri build relinked it and wiped the signature.
+          # the desktop build relinked it and wiped the signature.
           $serviceHost = Get-Item src-tauri/target/release/singboard-service.exe
           & $env:SIGNTOOL verify /pa $serviceHost.FullName
-          if ($LASTEXITCODE -ne 0) { throw "singboard-service.exe lost its signature during the Tauri build" }
+          if ($LASTEXITCODE -ne 0) { throw "singboard-service.exe lost its signature during the desktop build" }
           $hostHash = (Get-FileHash $serviceHost.FullName -Algorithm SHA256).Hash
           $embedded = Get-ChildItem src-tauri/target/release/build -Recurse -File -Filter singboard.service |
             Where-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash -eq $hostHash }
           if (-not $embedded) { throw "no embedded singboard.service matches the signed singboard-service.exe" }
 
           $files = @(Get-Item src-tauri/target/release/singboard.exe)
-          $files += Get-ChildItem src-tauri/target/release/bundle -Recurse -File -Include *.exe, *.msi -ErrorAction SilentlyContinue
           foreach ($f in $files) {
             & $env:SIGNTOOL sign /sha1 $env:CERT_THUMBPRINT /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com $f.FullName
             if ($LASTEXITCODE -ne 0) { throw "signing $($f.Name) failed" }

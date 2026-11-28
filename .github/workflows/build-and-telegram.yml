@@ -21,11 +21,11 @@ jobs:
       matrix:
         include:
           - channel: portable
-            build_args: --no-bundle
+            bundle: ""
           - channel: nsis
-            build_args: --bundles nsis
+            bundle: nsis
           - channel: msi
-            build_args: --bundles msi
+            bundle: msi
 
     steps:
       - name: Checkout
@@ -59,8 +59,12 @@ jobs:
         if: matrix.channel == 'msi'
         run: choco install wixtoolset -y
 
-      - name: Build Tauri app
-        run: pnpm tauri build ${{ matrix.build_args }}
+      - name: Build GPUI panel
+        run: ./src-tauri/scripts/build-desktop.ps1
+
+      - name: Package installer
+        if: matrix.bundle != ''
+        run: pnpm tauri bundle --ci --no-binary-patching --bundles ${{ matrix.bundle }}
 
       - name: Collect channel files
         shell: pwsh
