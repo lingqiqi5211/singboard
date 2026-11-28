@@ -4,7 +4,6 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use crate::CoreContext;
-use crate::service::scm;
 
 use super::{
     CORE_PROGRESS_EVENT, CoreAssetFormat, CoreUpdateResult, STAGED_MANIFEST, StagedCore,
@@ -13,25 +12,21 @@ use super::{
 };
 
 const CORE_EXE_NAME: &str = "sing-box.exe";
+/// 解压 / 写入核心文件的总大小上限
+const MAX_CORE_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
 
-pub fn asset_suffixes(asset_format: Option<CoreAssetFormat>) -> Result<Vec<String>, String> {
-    Ok(vec![
-        windows_asset_pattern(asset_format.unwrap_or_default(), std::env::consts::ARCH)?.into(),
-    ])
-}
-
-fn windows_asset_pattern(
-    asset_format: CoreAssetFormat,
-    arch: &str,
-) -> Result<&'static str, String> {
-    match (asset_format, arch) {
-        (CoreAssetFormat::Zip, "x86_64") => Ok("windows-amd64.zip"),
-        (CoreAssetFormat::Zip, "aarch64") => Ok("windows-arm64.zip"),
-        (CoreAssetFormat::Exe, "x86_64") => Ok("sing-box_windows_amd64.exe"),
-        (CoreAssetFormat::Exe, "aarch64") => Ok("sing-box_windows_arm64.exe"),
-        (CoreAssetFormat::TarGz, _) => Err("Windows 核心更新不支持 Android tar.gz 资产".into()),
-        (_, other) => Err(format!("不支持的 CPU 架构: {}", other)),
+/// 压缩包里改过名的核心（如 sing-box-1.14.4.exe），排除安装器 / 更新器之类
+fn is_candidate_core_exe(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".exe") else {
+        return false;
+    };
+    if !(stem.starts_with("sing-box") || stem.starts_with("singbox")) {
+        return false;
     }
+    !stem
+        .split(['-', '_', '.'])
+        .any(|token| matches!(token, "updater" | "installer" | "setup" | "service"))
 }
 
 fn downloaded_asset_path(staging: &Path, asset_format: CoreAssetFormat) -> PathBuf {
@@ -68,25 +63,50 @@ fn take_staged(
 }
 
 /// 从 zip 中解出 sing-box.exe（必需）与随附的 dll 依赖（如 naive 需要的
-/// libcronet.dll）。按文件名匹配、平铺写入 staging，不依赖目录结构。
-/// 返回解出的 dll 文件名列表。
+/// libcronet.dll）。按文件名匹配、平铺写入 staging，不依赖目录结构；
+/// 没有 sing-box.exe 时接受唯一一个改过名的核心 exe。返回解出的 dll 文件名列表。
 fn extract_core_files(
     zip_path: &Path,
     staging: &Path,
     asset_digest: &str,
 ) -> Result<Vec<String>, String> {
+    use std::io::Read;
+
     let bytes = verify_archive(zip_path, asset_digest)?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("读取压缩包失败: {}", e))?;
+
+    let mut exact_exe_index: Option<usize> = None;
+    let mut candidate_exe_indices: Vec<usize> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩包失败: {}", e))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.name().rsplit(['/', '\\']).next() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(CORE_EXE_NAME) {
+            exact_exe_index.get_or_insert(i);
+        } else if is_candidate_core_exe(name) {
+            candidate_exe_indices.push(i);
+        }
+    }
+    let exe_index = exact_exe_index
+        .or_else(|| (candidate_exe_indices.len() == 1).then(|| candidate_exe_indices[0]))
+        .ok_or_else(|| format!("压缩包内未找到 {}", CORE_EXE_NAME))?;
+
     if staging.exists() {
         std::fs::remove_dir_all(staging).map_err(|e| format!("清理临时目录失败: {}", e))?;
     }
     std::fs::create_dir_all(staging).map_err(|e| format!("创建临时目录失败: {}", e))?;
 
-    let mut found_exe = false;
     let mut dlls: Vec<String> = Vec::new();
+    let mut total_extracted: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("读取压缩包失败: {}", e))?;
         if entry.is_dir() {
@@ -96,23 +116,28 @@ fn extract_core_files(
         let Some(name) = entry.name().rsplit(['/', '\\']).next().map(str::to_string) else {
             continue;
         };
-        let dest = if name.eq_ignore_ascii_case(CORE_EXE_NAME) {
-            found_exe = true;
+        let dest = if i == exe_index {
             staging.join(CORE_EXE_NAME)
         } else if name.to_ascii_lowercase().ends_with(".dll") {
-            dlls.push(name.clone());
+            if !dlls.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                dlls.push(name.clone());
+            }
             staging.join(&name)
         } else {
             continue;
         };
+        let remaining = MAX_CORE_EXTRACT_BYTES.saturating_sub(total_extracted);
         let mut out =
             std::fs::File::create(&dest).map_err(|e| format!("写入临时文件失败: {}", e))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压失败: {}", e))?;
+        let mut limited = entry.take(remaining + 1);
+        let written =
+            std::io::copy(&mut limited, &mut out).map_err(|e| format!("解压失败: {}", e))?;
+        total_extracted = total_extracted.saturating_add(written);
+        if total_extracted > MAX_CORE_EXTRACT_BYTES {
+            return Err("解压后的核心文件超过大小上限".into());
+        }
     }
 
-    if !found_exe {
-        return Err(format!("压缩包内未找到 {}", CORE_EXE_NAME));
-    }
     Ok(dlls)
 }
 
@@ -134,6 +159,12 @@ fn prepare_core_files(
     if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(expected) {
         return Err("核心文件 SHA-256 校验失败，已中止更新".into());
     }
+    if bytes.len() as u64 > MAX_CORE_EXTRACT_BYTES {
+        return Err("核心文件超过大小上限".into());
+    }
+    if !bytes.starts_with(b"MZ") {
+        return Err("下载的文件不是有效的 Windows 可执行文件".into());
+    }
     if files_dir.exists() {
         std::fs::remove_dir_all(files_dir).map_err(|e| format!("清理临时目录失败: {}", e))?;
     }
@@ -144,12 +175,18 @@ fn prepare_core_files(
 }
 
 async fn probe_core_version(exe: &Path) -> Result<String, String> {
-    let output = tokio::process::Command::new(exe)
-        .args(["version"])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()
-        .await
-        .map_err(|e| format!("下载的核心无法运行: {}", e))?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(exe)
+            .args(["version"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .output(),
+    )
+    .await
+    .map_err(|_| "核心版本检测超时".to_string())?
+    .map_err(|e| format!("下载的核心无法运行: {}", e))?;
     if !output.status.success() {
         return Err("下载的核心无法运行（version 命令执行失败）".into());
     }
@@ -175,121 +212,8 @@ pub fn retry_io<F: FnMut() -> std::io::Result<()>>(
     Err(last_err.unwrap())
 }
 
-/// 停服务 → 备份旧核心（只留一份 .bak）→ 替换 exe 并覆盖随附 dll → 重启，
-/// 失败自动回滚（dll 按需求不备份，直接覆盖）
-pub fn swap_and_restart(
-    progress: &impl Fn(&str),
-    files: &[(String, Vec<u8>)],
-    target: &Path,
-    service_name: &str,
-) -> Result<bool, String> {
-    let exe_bytes = &files
-        .iter()
-        .find(|(name, _)| name == CORE_EXE_NAME)
-        .ok_or("更新清单缺少 sing-box.exe")?
-        .1;
-    let target_dir = target.parent().ok_or("sing-box 路径无效")?;
-    let new_path = target.with_extension("exe.new");
-    let bak_path = target.with_extension("exe.bak");
-
-    // 先落到目标同卷，后续 rename 才是原子操作
-    std::fs::write(&new_path, exe_bytes).map_err(|e| format!("复制新核心失败: {}", e))?;
-    let cleanup_new = || {
-        let _ = std::fs::remove_file(&new_path);
-    };
-
-    let was_running = match scm::query_service_status(service_name) {
-        Ok(status) => status.state == "running" || status.state == "starting",
-        Err(e) => {
-            cleanup_new();
-            return Err(e);
-        }
-    };
-
-    if was_running {
-        progress("replace");
-        if let Err(e) = scm::stop_service(service_name) {
-            cleanup_new();
-            return Err(format!("停止服务失败: {}", e));
-        }
-    } else {
-        progress("replace");
-    }
-
-    // 备份：旧核心存在才做；只保留一份备份
-    let had_old = target.exists();
-    if had_old {
-        let _ = std::fs::remove_file(&bak_path);
-        if let Err(e) = retry_io(3, || std::fs::rename(target, &bak_path)) {
-            cleanup_new();
-            if was_running {
-                let _ = scm::start_service(service_name);
-            }
-            return Err(format!("备份旧核心失败: {}", e));
-        }
-    }
-
-    if let Err(e) = std::fs::rename(&new_path, target) {
-        // 还原备份
-        if had_old {
-            let _ = std::fs::rename(&bak_path, target);
-        }
-        cleanup_new();
-        if was_running {
-            let _ = scm::start_service(service_name);
-        }
-        return Err(format!("替换核心失败: {}", e));
-    }
-
-    // 覆盖随附 dll（如 naive 依赖的 libcronet.dll）：不备份，直接覆盖。
-    // 失败则回滚 exe，避免 exe 与 dll 版本不一致
-    for (dll, bytes) in files.iter().filter(|(name, _)| name != CORE_EXE_NAME) {
-        let dll_dest = target_dir.join(dll);
-        if let Err(e) = retry_io(3, || std::fs::write(&dll_dest, bytes)) {
-            if had_old {
-                let _ = retry_io(3, || {
-                    std::fs::remove_file(target)?;
-                    std::fs::rename(&bak_path, target)
-                });
-            }
-            if was_running {
-                let _ = scm::start_service(service_name);
-            }
-            return Err(format!("更新 {} 失败: {}", dll, e));
-        }
-    }
-
-    if was_running {
-        progress("restart");
-        let start_result = scm::start_service(service_name).and_then(|_| {
-            std::thread::sleep(Duration::from_secs(2));
-            match scm::query_service_status(service_name) {
-                Ok(status) if status.state == "running" => Ok(()),
-                Ok(status) => Err(format!("服务未能保持运行（状态: {}）", status.state)),
-                Err(e) => Err(e),
-            }
-        });
-        if let Err(e) = start_result {
-            // 回滚到旧核心（copy 保留 .bak）
-            let _ = scm::stop_service(service_name);
-            let rollback = if had_old {
-                retry_io(3, || std::fs::copy(&bak_path, target).map(|_| ()))
-                    .map_err(|e| e.to_string())
-                    .and_then(|_| scm::start_service(service_name))
-            } else {
-                Err("无可用备份".into())
-            };
-            return match rollback {
-                Ok(()) => Err(format!("新核心启动失败，已回滚到旧版本。原因: {}", e)),
-                Err(re) => Err(format!("新核心启动失败: {}；回滚也失败: {}", e, re)),
-            };
-        }
-    }
-
-    Ok(was_running)
-}
-
-/// 下载资产并解压，返回其中 sing-box.exe 的 SHA-256。
+/// 返回资产中 sing-box.exe 的 SHA-256。裸 EXE 资产的 digest 就是核心哈希，
+/// 无需下载；ZIP 资产需下载并解压。
 /// 用于版本号相同时比对本地核心与上游资产是否一致（缓存未命中时调用）
 pub async fn probe_asset_core_hash(
     ctx: &CoreContext,
@@ -300,7 +224,10 @@ pub async fn probe_asset_core_hash(
     mirror: Option<String>,
 ) -> Result<String, String> {
     let asset_format = asset_format.unwrap_or_default();
-    core_asset_hash(&asset_digest)?;
+    let digest_hash = core_asset_hash(&asset_digest)?;
+    if asset_format == CoreAssetFormat::Exe {
+        return Ok(digest_hash.to_ascii_lowercase());
+    }
     let _guard = UPDATE_LOCK
         .try_lock()
         .map_err(|_| "更新正在进行中".to_string())?;
@@ -626,7 +553,7 @@ mod tests {
     fn cached_exe_is_verified_and_restores_only_trusted_files() {
         let staging = TestStaging::new();
         let path = downloaded_asset_path(&staging.0, CoreAssetFormat::Exe);
-        std::fs::write(&path, b"trusted exe").unwrap();
+        std::fs::write(&path, b"MZtrusted exe").unwrap();
         let digest = format!(
             "sha256:{}",
             crate::service::helper::sha256_file(&path).unwrap()
@@ -653,11 +580,11 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(files.join(CORE_EXE_NAME)).unwrap(),
-            b"trusted exe"
+            b"MZtrusted exe"
         );
         assert!(!files.join("untrusted.dll").exists());
         std::fs::remove_dir_all(&files).unwrap();
-        std::fs::write(&path, b"changed exe").unwrap();
+        std::fs::write(&path, b"MZchanged exe").unwrap();
         assert!(take_staged(&staging.0, ASSET_URL, 11, &digest, CoreAssetFormat::Exe).is_none());
         assert!(!files.exists());
         assert!(prepare_core_files(&path, &files, "", CoreAssetFormat::Exe).is_err());
@@ -681,5 +608,37 @@ mod tests {
 
         assert!(take_staged(&staging.0, ASSET_URL, size, &digest, CoreAssetFormat::Zip).is_none());
         assert!(!staging.0.join("files").exists());
+    }
+
+    #[test]
+    fn renamed_zip_exe_is_staged_as_sing_box_exe() {
+        let staging = TestStaging::new();
+        let write = |entries: &[&str]| {
+            let path = staging.0.join("core.zip");
+            let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for name in entries {
+                archive.start_file(*name, options).unwrap();
+                archive.write_all(name.as_bytes()).unwrap();
+            }
+            archive.finish().unwrap();
+            format!(
+                "sha256:{}",
+                crate::service::helper::sha256_file(&path).unwrap()
+            )
+        };
+        let files = staging.0.join("files");
+        let zip = staging.0.join("core.zip");
+
+        let digest = write(&["dist/sing-box-1.14.4.exe", "dist/sing-box-updater.exe"]);
+        extract_core_files(&zip, &files, &digest).unwrap();
+        assert_eq!(
+            std::fs::read(files.join(CORE_EXE_NAME)).unwrap(),
+            b"dist/sing-box-1.14.4.exe"
+        );
+
+        let digest = write(&["sing-box-a.exe", "sing-box-b.exe"]);
+        assert!(extract_core_files(&zip, &files, &digest).is_err());
     }
 }

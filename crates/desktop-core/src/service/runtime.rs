@@ -85,21 +85,62 @@ impl Snapshot {
     }
 
     pub fn refresh_config(&self) -> Result<Self, String> {
-        capture(&self.source_core, &self.source_config, &self.working_dir)
+        if self.is_protected() {
+            // 受保护副本直接复用当前运行核心；源配置缺失时沿用运行配置副本
+            let files = read_core_files(&self.core)?;
+            let bytes = read_config_with_fallback(&self.source_config, Some(&self.config))?;
+            return write_snapshot(
+                &files,
+                &bytes,
+                &self.source_core,
+                &self.source_config,
+                &self.working_dir,
+            );
+        }
+        let config = if self.config != self.source_config
+            && !self.source_config.exists()
+            && self.config.is_file()
+        {
+            &self.config
+        } else {
+            &self.source_config
+        };
+        capture(&self.source_core, config, &self.working_dir)
     }
 
     pub fn discard_replaced_by(&self, replacement: &Self) {
-        if !self.is_protected() {
-            return;
-        }
-        if self.core.parent() == replacement.core.parent() {
-            if self.config != replacement.config {
-                let _ = std::fs::remove_file(&self.config);
+        if self.is_protected() {
+            if self.core.parent() == replacement.core.parent() {
+                if self.config != replacement.config {
+                    let _ = std::fs::remove_file(&self.config);
+                }
+            } else if let Some(parent) = self.core.parent() {
+                remove_dir_retry(parent);
             }
-            return;
         }
-        if let Some(parent) = self.core.parent() {
-            let _ = std::fs::remove_dir_all(parent);
+        // 清理之前因占用而未删掉的其它运行副本目录
+        if let Ok(root) = protected::Directory::open(false)
+            && let Ok(entries) = std::fs::read_dir(root.path())
+        {
+            let keep = replacement.core.parent();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if keep != Some(path.as_path()) && is_runtime_path(&path, root.path()) {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+}
+
+/// 服务刚停止时核心文件可能仍被短暂占用，删除目录需要重试
+fn remove_dir_retry(path: &Path) {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+            break;
         }
     }
 }
@@ -122,6 +163,7 @@ fn is_runtime_path(path: &Path, root: &Path) -> bool {
 
 fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let parent = core.parent().ok_or("核心目录无效")?;
+    require_regular_source(core)?;
     let mut files = vec![(
         "sing-box.exe".into(),
         std::fs::read(core).map_err(|e| format!("读取核心失败: {e}"))?,
@@ -129,10 +171,16 @@ fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     for entry in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.to_ascii_lowercase().ends_with(".dll") && entry.path().is_file() {
+        let path = entry.path();
+        if name.to_ascii_lowercase().ends_with(".dll") {
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            use std::os::windows::fs::MetadataExt;
+            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+                return Err(format!("核心依赖不能是目录或重解析点: {}", path.display()));
+            }
             files.push((
                 name,
-                std::fs::read(entry.path()).map_err(|e| e.to_string())?,
+                std::fs::read(&path).map_err(|e| e.to_string())?,
             ));
         }
     }
@@ -178,6 +226,7 @@ fn write_snapshot(
 pub fn capture(core: &Path, config: &Path, working_dir: &str) -> Result<Snapshot, String> {
     let _directory = protected::Directory::pin(core.parent().ok_or("源核心目录无效")?)?;
     require_regular_source(core)?;
+    require_regular_source(config)?;
     let files = read_core_files(core)?;
     let bytes = std::fs::read(config).map_err(|e| format!("读取源配置失败: {e}"))?;
     let working_dir = if working_dir.trim().is_empty() {
@@ -192,7 +241,7 @@ pub fn capture(core: &Path, config: &Path, working_dir: &str) -> Result<Snapshot
     write_snapshot(&files, &bytes, core, config, &working_dir)
 }
 
-fn require_regular_source(path: &Path) -> Result<(), String> {
+pub(super) fn require_regular_source(path: &Path) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -213,9 +262,28 @@ fn normalized_source_path(path: &Path) -> Result<PathBuf, String> {
         .join(name))
 }
 
+/// 读取源配置；源配置被删除时，受保护副本可回退到运行配置副本
+fn read_config_with_fallback(
+    source_config: &Path,
+    protected_fallback: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    require_regular_source(source_config)?;
+    match std::fs::read(source_config) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(fallback) = protected_fallback {
+                std::fs::read(fallback).map_err(|e| format!("读取运行配置副本失败: {e}"))
+            } else {
+                Err(format!("读取源配置失败: {error}"))
+            }
+        }
+        Err(error) => Err(format!("读取源配置失败: {error}")),
+    }
+}
+
 pub fn capture_update(current: &Snapshot, files: &[(String, Vec<u8>)]) -> Result<Snapshot, String> {
-    let config =
-        std::fs::read(&current.source_config).map_err(|e| format!("读取源配置失败: {e}"))?;
+    let fallback = current.is_protected().then_some(current.config.as_path());
+    let config = read_config_with_fallback(&current.source_config, fallback)?;
     write_snapshot(
         files,
         &config,
@@ -235,7 +303,10 @@ pub fn apply_update(
 ) -> Result<bool, String> {
     let status = scm::query_service_status(service)?;
     if status.state == "not_installed" {
-        return crate::update::platform::swap_and_restart(progress, files, target, service);
+        // 未安装服务时只替换源文件；事务化替换核心与 DLL，失败自动回滚
+        progress("replace");
+        super::source_files::SourceFiles::replace(target, files)?.commit();
+        return Ok(false);
     }
     let current = Snapshot::read(service)?;
     let _source_directory =
@@ -261,7 +332,6 @@ pub fn apply_update(
             &current.working_dir,
         )?
     };
-    let next = capture_update(&previous, files)?;
     let was_running = matches!(status.state.as_str(), "running" | "starting");
     progress("replace");
     if was_running {
@@ -271,9 +341,18 @@ pub fn apply_update(
         if was_running {
             let _ = scm::start_service(service);
         }
-        next.discard_replaced_by(&previous);
         return Err(error);
     }
+    // 停止服务后再生成新副本，避免清理运行副本时目录仍被占用
+    let next = match capture_update(&previous, files) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if was_running {
+                let _ = scm::start_service(service);
+            }
+            return Err(error);
+        }
+    };
     let mut source_files = None;
     let result = (|| {
         source_files = Some(super::source_files::SourceFiles::replace(&target, files)?);
@@ -341,5 +420,27 @@ mod tests {
         ));
         assert!(!is_runtime_path(&root.join("runtime-user-files"), root));
         assert!(!is_runtime_path(&root.join("runtime-"), root));
+    }
+
+    #[test]
+    fn missing_source_config_falls_back_to_protected_snapshot_config() {
+        let dir = std::env::temp_dir().join(unique_name("runtime-config-test"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let existing = dir.join("source.json");
+        let snapshot_cfg = dir.join("runtime-config.json");
+        std::fs::write(&existing, b"{\"from\":\"source\"}").unwrap();
+        std::fs::write(&snapshot_cfg, b"{\"from\":\"snapshot\"}").unwrap();
+
+        assert_eq!(
+            read_config_with_fallback(&existing, Some(&snapshot_cfg)).unwrap(),
+            b"{\"from\":\"source\"}"
+        );
+        assert_eq!(
+            read_config_with_fallback(&missing, Some(&snapshot_cfg)).unwrap(),
+            b"{\"from\":\"snapshot\"}"
+        );
+        assert!(read_config_with_fallback(&missing, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

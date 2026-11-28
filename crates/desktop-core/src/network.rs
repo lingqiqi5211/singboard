@@ -35,29 +35,51 @@ fn get_system_proxy() -> Option<String> {
         return None;
     }
 
-    let addr = if server.contains('=') {
-        server
+    parse_proxy_server(&server)
+}
+
+/// 解析 Internet Settings 的 ProxyServer：单一地址，或按协议分配的
+/// `http=...;https=...;socks=...`（依次优先 https、http、socks）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_proxy_server(server: &str) -> Option<String> {
+    let (scheme, addr) = if server.contains('=') {
+        let pairs: Vec<(&str, &str)> = server
             .split(';')
-            .find(|s| s.starts_with("http="))
-            .map(|s| s.trim_start_matches("http=").to_string())
-            .unwrap_or_else(|| server.split(';').next().unwrap_or("").to_string())
+            .filter_map(|entry| {
+                let (k, v) = entry.trim().split_once('=')?;
+                let v = v.trim();
+                if v.is_empty() { None } else { Some((k.trim(), v)) }
+            })
+            .collect();
+        pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("https"))
+            .or_else(|| pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case("http")))
+            .or_else(|| pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case("socks")))
+            .map(|(k, v)| {
+                let scheme = if k.eq_ignore_ascii_case("socks") { "socks5://" } else { "http://" };
+                (scheme, v.to_string())
+            })?
     } else {
-        server
+        ("http://", server.trim().to_string())
     };
 
     if addr.is_empty() {
         return None;
     }
 
-    if addr.starts_with("http://") || addr.starts_with("https://") {
+    if addr.contains("://") {
         Some(addr)
     } else {
-        Some(format!("http://{}", addr))
+        Some(format!("{scheme}{addr}"))
     }
 }
 
 pub fn build_client(timeout: Option<Duration>) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder();
+    // 未设置总超时时，也避免连接或读取无限挂起
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60));
 
     if let Some(t) = timeout {
         builder = builder.timeout(t);
@@ -109,9 +131,16 @@ pub async fn http_ping(url: String, count: u32) -> Result<f64, String> {
 
     for _ in 0..count {
         let start = Instant::now();
-        if client.head(&url).send().await.is_ok() {
-            total += start.elapsed().as_secs_f64() * 1000.0;
-            success += 1;
+        // 只把真正可达的响应计入延迟；405 表示服务器不支持 HEAD 但可达
+        if let Ok(resp) = client.head(&url).send().await {
+            let status = resp.status();
+            if status.is_success()
+                || status.is_redirection()
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                total += start.elapsed().as_secs_f64() * 1000.0;
+                success += 1;
+            }
         }
     }
 
@@ -306,4 +335,27 @@ async fn dns_query_with(
         server,
         records,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_single_and_per_protocol_proxy_servers() {
+        assert_eq!(parse_proxy_server("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(parse_proxy_server("http://127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            parse_proxy_server("http=127.0.0.1:1;https=127.0.0.1:2;socks=127.0.0.1:3").as_deref(),
+            Some("http://127.0.0.1:2")
+        );
+        assert_eq!(
+            parse_proxy_server("ftp=127.0.0.1:9; HTTP = 127.0.0.1:1").as_deref(),
+            Some("http://127.0.0.1:1")
+        );
+        assert_eq!(parse_proxy_server("socks=127.0.0.1:3").as_deref(), Some("socks5://127.0.0.1:3"));
+        assert_eq!(parse_proxy_server("ftp=127.0.0.1:9"), None);
+        assert_eq!(parse_proxy_server("https=;http="), None);
+        assert_eq!(parse_proxy_server("   "), None);
+    }
 }

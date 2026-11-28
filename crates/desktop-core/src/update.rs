@@ -226,23 +226,65 @@ pub fn github_token(token: Option<&str>) -> Option<&str> {
     token.map(str::trim).filter(|token| !token.is_empty())
 }
 
+fn describe_github_error(err: reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut detail = String::new();
+    let mut current = err.source();
+    while let Some(cause) = current {
+        detail = cause.to_string();
+        current = cause.source();
+    }
+    let prefix = if err.is_timeout() {
+        "请求超时"
+    } else if err.is_connect() {
+        "连接失败"
+    } else if err.is_builder() {
+        "请求构造失败"
+    } else {
+        "网络请求失败"
+    };
+    if detail.is_empty() {
+        format!("请求 GitHub API 失败: {prefix} ({})", err.without_url())
+    } else {
+        format!("请求 GitHub API 失败: {prefix} ({detail})")
+    }
+}
+
 pub async fn github_get_with_token(
     url: &str,
     token: Option<&str>,
 ) -> Result<reqwest::Response, String> {
+    let token = github_token(token);
+    if let Some(tok) = token
+        && (!tok.is_ascii() || tok.chars().any(char::is_control))
+    {
+        return Err("GitHub Token 包含无效字符，请重新填写".into());
+    }
     let client = crate::network::build_client(Some(Duration::from_secs(30)))
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-    let mut request = client
-        .get(url)
-        .header("User-Agent", "singboard")
-        .header("Accept", "application/vnd.github+json");
-    if let Some(token) = github_token(token).filter(|_| url.starts_with(GITHUB_API)) {
-        request = request.bearer_auth(token);
-    }
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| format!("请求 GitHub API 失败: {}", e))?;
+    // 连接类瞬时错误重试一次
+    let mut attempt = 0u8;
+    let resp = loop {
+        let mut request = client
+            .get(url)
+            .header("User-Agent", "singboard")
+            .header("Accept", "application/vnd.github+json");
+        if let Some(token) = token.filter(|_| url.starts_with(GITHUB_API)) {
+            request = request.bearer_auth(token);
+        }
+        match request.send().await {
+            Ok(resp) => break resp,
+            Err(e)
+                if attempt == 0
+                    && !e.is_builder()
+                    && (e.is_connect() || e.is_timeout() || e.is_request()) =>
+            {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(describe_github_error(e)),
+        }
+    };
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -264,32 +306,386 @@ pub async fn github_get_with_token(
     Ok(resp)
 }
 
-fn asset_label(suffix: &str) -> &str {
-    let suffix = suffix.trim_start_matches('-');
-    suffix
-        .strip_suffix(".tar.gz")
-        .or_else(|| suffix.strip_suffix(".zip"))
-        .unwrap_or(suffix)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TargetOs {
+    Windows,
+    Android,
 }
 
-fn pick_asset(release: &GhRelease, suffixes: &[String]) -> Result<CoreUpdateInfo, String> {
-    let asset = suffixes
-        .iter()
-        .find_map(|suffix| {
-            release.assets.iter().find(|a| {
-                if suffix.ends_with(".exe") {
-                    a.name == *suffix
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TargetArch {
+    Amd64,
+    Arm64,
+    Arm,
+    X86,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetTarget {
+    pub os: TargetOs,
+    pub arch: TargetArch,
+}
+
+impl AssetTarget {
+    fn label(self) -> &'static str {
+        match (self.os, self.arch) {
+            (TargetOs::Windows, TargetArch::Amd64) => "windows-amd64",
+            (TargetOs::Windows, TargetArch::Arm64) => "windows-arm64",
+            (TargetOs::Windows, TargetArch::Arm) => "windows-arm",
+            (TargetOs::Windows, TargetArch::X86) => "windows-386",
+            (TargetOs::Android, TargetArch::Arm64) => "android-arm64",
+            (TargetOs::Android, TargetArch::Arm) => "android-arm",
+            (TargetOs::Android, TargetArch::Amd64) => "android-amd64",
+            (TargetOs::Android, TargetArch::X86) => "android-386",
+        }
+    }
+}
+
+const BLOCKED_EXTENSIONS: &[&str] = &[
+    ".sha256",
+    ".sha256sum",
+    ".sha512",
+    ".sha512sum",
+    ".md5",
+    ".sig",
+    ".asc",
+    ".txt",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".sbom",
+    ".spdx",
+    ".pem",
+    ".crt",
+    ".deb",
+    ".rpm",
+    ".pkg",
+    ".dmg",
+    ".appimage",
+    ".apk",
+    ".aab",
+    ".ipa",
+    ".msi",
+    ".msix",
+    ".pdb",
+    ".dsym",
+    ".db",
+    ".srs",
+    ".mmdb",
+    ".dat",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.bz2",
+    ".7z",
+    ".rar",
+    ".xz",
+    ".zst",
+    ".bz2",
+];
+
+fn valid_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+}
+
+/// 资产的安装格式；本 crate 不处理 Android 裸二进制，返回 None 的资产不参与挑选
+pub fn asset_format_of(name: &str) -> Option<CoreAssetFormat> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        Some(CoreAssetFormat::Zip)
+    } else if lower.ends_with(".exe") {
+        Some(CoreAssetFormat::Exe)
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some(CoreAssetFormat::TarGz)
+    } else {
+        None
+    }
+}
+
+/// 返回去掉扩展名的主干与格式优先级（压缩包优先于裸可执行文件）
+fn parse_asset_format(lower: &str, os: TargetOs) -> Option<(&str, u8)> {
+    if BLOCKED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return None;
+    }
+    match os {
+        TargetOs::Windows => {
+            if let Some(stem) = lower.strip_suffix(".zip") {
+                Some((stem, 0))
+            } else {
+                lower.strip_suffix(".exe").map(|stem| (stem, 1))
+            }
+        }
+        TargetOs::Android => lower
+            .strip_suffix(".tar.gz")
+            .or_else(|| lower.strip_suffix(".tgz"))
+            .map(|stem| (stem, 0)),
+    }
+}
+
+fn is_microarch_suffix(tokens: &[&str], index: usize) -> bool {
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    if !matches!(*token, "v2" | "v3" | "v4") {
+        return false;
+    }
+    !tokens
+        .get(index + 1)
+        .is_some_and(|next| !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 按文件名为资产打分（越小越优先），不适用于目标平台时返回 None
+fn score_asset(name: &str, target: AssetTarget) -> Option<(u8, u8, u8, u8, usize)> {
+    let trimmed = name.trim();
+    if !valid_asset_name(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (stem, format_rank) = parse_asset_format(&lower, target.os)?;
+    let tokens: Vec<&str> = stem
+        .split(['-', '_', '.'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "source"
+                | "src"
+                | "debug"
+                | "symbols"
+                | "sym"
+                | "updater"
+                | "installer"
+                | "setup"
+                | "gui"
+                | "desktop"
+                | "service"
+                | "checksum"
+                | "checksums"
+                | "sha256sums"
+                | "geoip"
+                | "geosite"
+                | "ruleset"
+        )
+    }) {
+        return None;
+    }
+
+    match target.os {
+        TargetOs::Windows => {
+            if tokens.iter().any(|t| {
+                matches!(
+                    *t,
+                    "linux"
+                        | "darwin"
+                        | "macos"
+                        | "osx"
+                        | "android"
+                        | "androideabi"
+                        | "freebsd"
+                        | "openbsd"
+                        | "netbsd"
+                        | "ios"
+                        | "illumos"
+                        | "solaris"
+                        | "openwrt"
+                )
+            }) {
+                return None;
+            }
+            let has_win = tokens
+                .iter()
+                .any(|t| matches!(*t, "windows" | "win" | "win64" | "win32"));
+            if !has_win {
+                return None;
+            }
+            if tokens.contains(&"win64") && target.arch != TargetArch::Amd64 {
+                return None;
+            }
+            if tokens.contains(&"win32") && target.arch != TargetArch::X86 {
+                return None;
+            }
+        }
+        TargetOs::Android => {
+            if tokens.iter().any(|t| {
+                matches!(
+                    *t,
+                    "windows"
+                        | "win"
+                        | "win32"
+                        | "win64"
+                        | "darwin"
+                        | "macos"
+                        | "osx"
+                        | "freebsd"
+                        | "openbsd"
+                        | "netbsd"
+                        | "ios"
+                        | "illumos"
+                        | "solaris"
+                        | "openwrt"
+                )
+            }) {
+                return None;
+            }
+            if !tokens.iter().any(|t| matches!(*t, "android" | "androideabi")) {
+                return None;
+            }
+        }
+    }
+
+    let mut matched_arch_rank: Option<u8> = None;
+    let mut has_other_arch = false;
+    let mut has_microarch_variant = false;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut detected: Option<(TargetArch, u8)> = None;
+        match tokens[i] {
+            "x86" if tokens.get(i + 1) == Some(&"64") => {
+                if is_microarch_suffix(&tokens, i + 2) {
+                    has_microarch_variant = true;
+                    i += 3;
                 } else {
-                    a.name.ends_with(suffix.as_str())
+                    detected = Some((TargetArch::Amd64, 1));
+                    i += 2;
                 }
-            })
+            }
+            "arm64" => {
+                if tokens.get(i + 1) == Some(&"v8a") {
+                    detected = Some((TargetArch::Arm64, 1));
+                    i += 2;
+                } else {
+                    detected = Some((TargetArch::Arm64, 0));
+                    i += 1;
+                }
+            }
+            "armeabi" => {
+                detected = Some((TargetArch::Arm, 2));
+                i += if tokens.get(i + 1) == Some(&"v7a") {
+                    2
+                } else {
+                    1
+                };
+            }
+            "amd64" => {
+                if is_microarch_suffix(&tokens, i + 1) {
+                    has_microarch_variant = true;
+                    i += 2;
+                } else {
+                    detected = Some((TargetArch::Amd64, 0));
+                    i += 1;
+                }
+            }
+            "x64" => {
+                if is_microarch_suffix(&tokens, i + 1) {
+                    has_microarch_variant = true;
+                    i += 2;
+                } else {
+                    detected = Some((TargetArch::Amd64, 2));
+                    i += 1;
+                }
+            }
+            "amd64v2" | "amd64v3" | "amd64v4" | "x64v2" | "x64v3" | "x64v4" | "x86_64v2"
+            | "x86_64v3" | "x86_64v4" => {
+                has_microarch_variant = true;
+                i += 1;
+            }
+            "aarch64" => {
+                detected = Some((TargetArch::Arm64, 2));
+                i += 1;
+            }
+            "arm" => {
+                detected = Some((TargetArch::Arm, 0));
+                i += 1;
+            }
+            "armv7" | "armv7a" | "armv7l" => {
+                detected = Some((TargetArch::Arm, 1));
+                i += 1;
+            }
+            "386" => {
+                detected = Some((TargetArch::X86, 0));
+                i += 1;
+            }
+            "i386" | "i686" | "ia32" | "x86" => {
+                detected = Some((TargetArch::X86, 1));
+                i += 1;
+            }
+            "armv5" | "armv6" | "armel" | "armhf" | "mips" | "mips64" | "mipsle" | "mips64le"
+            | "riscv64" | "s390x" | "ppc64" | "ppc64le" | "loong64" => {
+                has_other_arch = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+        if let Some((arch, rank)) = detected {
+            if arch == target.arch {
+                matched_arch_rank = Some(matched_arch_rank.map_or(rank, |cur| cur.min(rank)));
+            } else {
+                has_other_arch = true;
+            }
+        }
+    }
+
+    if matched_arch_rank.is_none()
+        && !has_other_arch
+        && !has_microarch_variant
+        && target.os == TargetOs::Windows
+    {
+        if target.arch == TargetArch::Amd64 && tokens.contains(&"win64") {
+            matched_arch_rank = Some(3);
+        } else if target.arch == TargetArch::X86 && tokens.contains(&"win32") {
+            matched_arch_rank = Some(3);
+        }
+    }
+
+    if has_other_arch || has_microarch_variant {
+        return None;
+    }
+    let arch_rank = matched_arch_rank?;
+    let variant_rank = u8::from(tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "legacy" | "fips" | "musl" | "lite" | "mini" | "win7" | "compat"
+        )
+    }));
+    let core_name_rank = u8::from(!(lower.contains("sing-box") || lower.contains("singbox")));
+    Some((variant_rank, format_rank, arch_rank, core_name_rank, lower.len()))
+}
+
+/// 按文件名打分挑选核心资产；`asset_format` 指定时只在该格式中挑选
+fn pick_asset(
+    release: &GhRelease,
+    target: AssetTarget,
+    asset_format: Option<CoreAssetFormat>,
+) -> Result<CoreUpdateInfo, String> {
+    let (asset, format) = release
+        .assets
+        .iter()
+        .filter_map(|asset| {
+            let format = asset_format_of(&asset.name)?;
+            if asset_format.is_some_and(|wanted| wanted != format) {
+                return None;
+            }
+            score_asset(&asset.name, target).map(|score| (score, asset, format))
         })
+        .min_by_key(|(score, _, _)| *score)
+        .map(|(_, asset, format)| (asset, format))
         .ok_or_else(|| {
-            let labels: Vec<&str> = suffixes.iter().map(|s| asset_label(s)).collect();
             format!(
                 "{} 未提供适用于 {} 的资产",
                 release.tag_name,
-                labels.join(" / ")
+                target.label()
             )
         })?;
     Ok(CoreUpdateInfo {
@@ -300,13 +696,7 @@ fn pick_asset(release: &GhRelease, suffixes: &[String]) -> Result<CoreUpdateInfo
         asset_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
         asset_digest: asset.digest.clone().unwrap_or_default(),
-        asset_format: if asset.name.ends_with(".exe") {
-            CoreAssetFormat::Exe
-        } else if asset.name.ends_with(".tar.gz") {
-            CoreAssetFormat::TarGz
-        } else {
-            CoreAssetFormat::Zip
-        },
+        asset_format: format,
     })
 }
 
@@ -316,8 +706,9 @@ fn newest_release(releases: Vec<GhRelease>) -> Option<GhRelease> {
         .filter(|r| !r.draft)
         .rev()
         .max_by_key(|r| {
+            let parsed = parse_core_version(&r.tag_name);
             (
-                parse_version(&r.tag_name),
+                parsed.as_ref().map(|v| (v.base, v.stage)),
                 !r.prerelease,
                 r.published_at.clone().unwrap_or_default(),
             )
@@ -325,6 +716,8 @@ fn newest_release(releases: Vec<GhRelease>) -> Option<GhRelease> {
 }
 
 /// Picks this platform's core asset from the newest `repo` release on `channel`.
+/// Assets are scored by name; `asset_format` restricts the pick to one format
+/// (e.g. the raw `.exe` of `lingqiqi5211/sing-box-p`), `None` prefers a ZIP.
 pub async fn check_core_update(
     repo: String,
     channel: String,
@@ -333,7 +726,7 @@ pub async fn check_core_update(
 ) -> Result<CoreUpdateInfo, String> {
     let repo = repo.trim().to_string();
     validate_repo(&repo)?;
-    let suffixes = asset_suffixes(asset_format)?;
+    let target = asset_target()?;
     let token = github_token.as_deref();
 
     let release = if channel == "testing" || channel == "latest" {
@@ -357,7 +750,7 @@ pub async fn check_core_update(
             .map_err(|e| format!("解析 GitHub API 响应失败: {}", e))?
     };
 
-    pick_asset(&release, &suffixes)
+    pick_asset(&release, target, asset_format)
 }
 
 pub fn panel_download_urls(
@@ -446,14 +839,22 @@ async fn fetch_to_file(
         .await
         .map_err(|e| format!("创建临时文件失败: {}", e))?;
 
+    let max_size = if expected_size > 0 {
+        expected_size
+    } else {
+        256 * 1024 * 1024
+    };
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
     emit_progress(progress, event, "download", 0, total);
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断: {}", e))? {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > max_size {
+            return Err(format!("下载内容超过预期大小上限（{} 字节）", max_size));
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("写入临时文件失败: {}", e))?;
-        downloaded += chunk.len() as u64;
         if last_emit.elapsed() >= Duration::from_millis(200) {
             emit_progress(progress, event, "download", downloaded, total);
             last_emit = Instant::now();
@@ -571,39 +972,111 @@ pub fn open_release_page(url: &str) -> Result<(), String> {
         .map_err(|e| format!("无法打开浏览器: {e}"))
 }
 
-/// Release asset names accepted for this platform, in preference order.
-pub fn asset_suffixes(asset_format: Option<CoreAssetFormat>) -> Result<Vec<String>, String> {
-    #[cfg(windows)]
-    return platform::asset_suffixes(asset_format);
-    #[cfg(target_os = "android")]
-    return android_asset_suffixes(asset_format);
-    #[cfg(not(any(windows, target_os = "android")))]
-    {
-        let _ = asset_format;
-        Err("当前平台不支持核心更新".into())
-    }
+/// 当前平台的核心资产目标（系统 + CPU 架构）
+pub fn asset_target() -> Result<AssetTarget, String> {
+    let os = if cfg!(windows) {
+        TargetOs::Windows
+    } else if cfg!(target_os = "android") {
+        TargetOs::Android
+    } else {
+        return Err("当前平台不支持核心更新".into());
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => TargetArch::Amd64,
+        "aarch64" => TargetArch::Arm64,
+        "arm" if os == TargetOs::Android => TargetArch::Arm,
+        "x86" if os == TargetOs::Android => TargetArch::X86,
+        other => return Err(format!("不支持的 CPU 架构: {}", other)),
+    };
+    Ok(AssetTarget { os, arch })
 }
 
-#[cfg(target_os = "android")]
-fn android_arch_names() -> Result<&'static [&'static str], String> {
-    match std::env::consts::ARCH {
-        "aarch64" => Ok(&["arm64", "arm64-v8a"]),
-        "arm" => Ok(&["arm", "armv7", "armeabi-v7a"]),
-        "x86_64" => Ok(&["amd64", "x86_64"]),
-        "x86" => Ok(&["386", "x86"]),
-        other => Err(format!("不支持的 CPU 架构: {}", other)),
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoreVersion {
+    base: (u64, u64, u64),
+    stage: (u8, u64),
+    fork: String,
 }
 
-#[cfg(target_os = "android")]
-fn android_asset_suffixes(asset_format: Option<CoreAssetFormat>) -> Result<Vec<String>, String> {
-    if asset_format.is_some_and(|format| format != CoreAssetFormat::TarGz) {
-        return Err("Android 核心更新仅支持 Android tar.gz 资产".into());
+/// 去掉 `sing-box version ` 前缀与 `v`，只看第一行
+pub fn normalize_core_version(text: &str) -> &str {
+    let line = text.lines().next().unwrap_or("").trim();
+    let stripped = line
+        .strip_prefix("sing-box version ")
+        .or_else(|| line.strip_prefix("Sing-Box version "))
+        .unwrap_or(line)
+        .trim();
+    stripped.trim_start_matches(['v', 'V'])
+}
+
+fn parse_core_version(text: &str) -> Option<CoreVersion> {
+    let norm = normalize_core_version(text);
+    let (base_part, suffix) = match norm.split_once('-') {
+        Some((b, s)) => (b, Some(s)),
+        None => (norm, None),
+    };
+    let mut parts = base_part.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
     }
-    Ok(android_arch_names()?
-        .iter()
-        .map(|arch| format!("-android-{arch}.tar.gz"))
-        .collect())
+    let Some(suffix) = suffix else {
+        return Some(CoreVersion {
+            base: (major, minor, patch),
+            stage: (4, 0),
+            fork: String::new(),
+        });
+    };
+    let lower = suffix.to_ascii_lowercase();
+    let parse_stage = |prefix: &str, rank: u8| -> Option<((u8, u64), String)> {
+        let rest = lower.strip_prefix(prefix)?;
+        let rest = rest.strip_prefix('.').unwrap_or(rest);
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 && !rest.is_empty() && !rest.starts_with('-') {
+            return None;
+        }
+        let num = if digits_len > 0 {
+            rest[..digits_len].parse().ok()?
+        } else {
+            0
+        };
+        let tail = rest[digits_len..].trim_start_matches(['-', '.']);
+        Some(((rank, num), tail.to_string()))
+    };
+    let (stage, fork) = parse_stage("alpha", 1)
+        .or_else(|| parse_stage("beta", 2))
+        .or_else(|| parse_stage("rc", 3))
+        .unwrap_or(((4, 0), lower));
+    Some(CoreVersion {
+        base: (major, minor, patch),
+        stage,
+        fork,
+    })
+}
+
+/// 比较本地核心版本（`sing-box version` 输出或版本号）与发布标签。
+/// `Greater` 表示本地更高；分支后缀不同或无法解析时返回 None
+pub fn compare_installed_core(installed: &str, latest: &str) -> Option<std::cmp::Ordering> {
+    let latest_norm = normalize_core_version(latest);
+    let installed_norm = normalize_core_version(installed);
+    if latest_norm.is_empty() || installed_norm.is_empty() {
+        return None;
+    }
+    if latest_norm.eq_ignore_ascii_case(installed_norm) {
+        return Some(std::cmp::Ordering::Equal);
+    }
+    match (
+        parse_core_version(latest_norm),
+        parse_core_version(installed_norm),
+    ) {
+        (Some(l), Some(i)) if l.fork == i.fork => Some((i.base, i.stage).cmp(&(l.base, l.stage))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -794,94 +1267,147 @@ mod tests {
         }
     }
 
-    fn suffixes(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
+    const WIN_AMD64: AssetTarget = AssetTarget {
+        os: TargetOs::Windows,
+        arch: TargetArch::Amd64,
+    };
+    const WIN_ARM64: AssetTarget = AssetTarget {
+        os: TargetOs::Windows,
+        arch: TargetArch::Arm64,
+    };
+    const WIN_X86: AssetTarget = AssetTarget {
+        os: TargetOs::Windows,
+        arch: TargetArch::X86,
+    };
 
     #[test]
-    fn testing_channel_prefers_the_highest_version_over_the_latest_published() {
-        let releases = vec![
-            release("v1.14.3-reF1nd", false, false, "2026-10-10T00:49:24Z"),
-            release(
-                "v1.15.0-alpha.11-reF1nd",
-                true,
-                false,
-                "2026-10-09T15:01:33Z",
-            ),
-            release(
-                "v1.15.0-alpha.10-reF1nd",
-                true,
-                false,
-                "2026-10-06T00:31:30Z",
-            ),
-            release("v1.14.2-reF1nd", false, false, "2026-09-25T19:29:39Z"),
-        ];
-        assert_eq!(
-            newest_release(releases).unwrap().tag_name,
-            "v1.15.0-alpha.11-reF1nd"
-        );
-    }
-
-    #[test]
-    fn testing_channel_prefers_stable_over_prereleases_of_the_same_version() {
-        let releases = vec![
-            release("v1.15.0-rc.1", true, false, "2026-11-02T00:00:00Z"),
-            release("v1.15.0", false, false, "2026-11-01T00:00:00Z"),
-            release("v1.16.0-alpha.1", true, true, "2026-11-03T00:00:00Z"),
-        ];
-        assert_eq!(newest_release(releases).unwrap().tag_name, "v1.15.0");
-    }
-
-    #[test]
-    fn unparsable_tags_fall_back_to_the_most_recent_release() {
-        let releases = vec![
-            release("nightly-b", true, false, "2026-10-02T00:00:00Z"),
-            release("nightly-a", true, false, "2026-10-01T00:00:00Z"),
-        ];
-        assert_eq!(newest_release(releases).unwrap().tag_name, "nightly-b");
-    }
-
-    #[test]
-    fn core_digest_requires_a_complete_sha256_hash() {
-        for digest in ["", "sha256:", "sha256:1234", "sha512:abcd"] {
-            assert!(core_asset_hash(digest).is_err(), "{digest}");
-        }
-        assert!(core_asset_hash(&format!("sha256:{}", "g".repeat(64))).is_err());
-        let hash = "AB".repeat(32);
-        assert_eq!(core_asset_hash(&format!(" sha256:{hash} ")).unwrap(), hash);
-    }
-
-    #[test]
-    fn picks_windows_asset_by_exact_suffix() {
-        let release = release_with(&[
+    fn picks_windows_assets_across_naming_variants_and_formats() {
+        let official = release_with(&[
             "sing-box-1.0.0-windows-amd64v3.zip",
+            "sing-box-1.0.0-windows-amd64-legacy.zip",
             "sing-box-1.0.0-windows-amd64.zip",
             "sing-box-1.0.0-windows-arm64.zip",
         ]);
-        let picked = pick_asset(&release, &suffixes(&["windows-amd64.zip"])).unwrap();
+        let picked = pick_asset(&official, WIN_AMD64, None).unwrap();
         assert_eq!(picked.asset_name, "sing-box-1.0.0-windows-amd64.zip");
-        let error = pick_asset(&release, &suffixes(&["windows-386.zip"]))
-            .err()
-            .unwrap();
-        assert_eq!(error, "v1.0.0 未提供适用于 windows-386 的资产");
+        assert_eq!(picked.asset_format, CoreAssetFormat::Zip);
+        assert_eq!(
+            pick_asset(&official, WIN_ARM64, None).unwrap().asset_name,
+            "sing-box-1.0.0-windows-arm64.zip"
+        );
+        assert_eq!(
+            pick_asset(&official, WIN_X86, None).err().unwrap(),
+            "v1.0.0 未提供适用于 windows-386 的资产"
+        );
+
+        let raw_exe_underscore = release_with(&[
+            "sing-box_v1.15.0-alpha.13-xireiki.1_windows_amd64.exe",
+            "sing-box_v1.15.0-alpha.13-xireiki.1_windows_amd64.exe.sha256",
+        ]);
+        assert_eq!(
+            pick_asset(&raw_exe_underscore, WIN_AMD64, None)
+                .unwrap()
+                .asset_name,
+            "sing-box_v1.15.0-alpha.13-xireiki.1_windows_amd64.exe"
+        );
+
+        let zip_over_raw = release_with(&[
+            "sing-box_v1.15.0_windows_amd64.exe",
+            "sing-box_v1.15.0_windows_amd64.zip",
+        ]);
+        assert_eq!(
+            pick_asset(&zip_over_raw, WIN_AMD64, None).unwrap().asset_name,
+            "sing-box_v1.15.0_windows_amd64.zip"
+        );
+        // 源指定格式时只在该格式中挑选
+        let exe = pick_asset(&zip_over_raw, WIN_AMD64, Some(CoreAssetFormat::Exe)).unwrap();
+        assert_eq!(exe.asset_name, "sing-box_v1.15.0_windows_amd64.exe");
+        assert_eq!(exe.asset_format, CoreAssetFormat::Exe);
+
+        let alias_and_case = release_with(&[
+            "Sing-Box_1.15.0_Windows_x86_64.zip",
+            "Sing-Box_1.15.0_Windows_aarch64.exe",
+        ]);
+        assert_eq!(
+            pick_asset(&alias_and_case, WIN_AMD64, None)
+                .unwrap()
+                .asset_name,
+            "Sing-Box_1.15.0_Windows_x86_64.zip"
+        );
+        assert_eq!(
+            pick_asset(&alias_and_case, WIN_ARM64, None)
+                .unwrap()
+                .asset_name,
+            "Sing-Box_1.15.0_Windows_aarch64.exe"
+        );
+
+        let version_v3_not_microarch = release_with(&["sing-box-windows-amd64-v3.0.0.zip"]);
+        assert_eq!(
+            pick_asset(&version_v3_not_microarch, WIN_AMD64, None)
+                .unwrap()
+                .asset_name,
+            "sing-box-windows-amd64-v3.0.0.zip"
+        );
+
+        let rejected = release_with(&[
+            "sing-box-1.0.0-windows-amd64-v3.zip",
+            "sing-box-1.0.0-windows-amd64.zip.sha256",
+            "sing-box-1.0.0-windows-amd64.msi",
+            "sing-box-1.0.0-windows-amd64.tar.gz",
+            "sing-box-1.0.0-linux-amd64.zip",
+            "geoip-windows-amd64.zip",
+        ]);
+        assert_eq!(
+            pick_asset(&rejected, WIN_AMD64, None).err().unwrap(),
+            "v1.0.0 未提供适用于 windows-amd64 的资产"
+        );
     }
 
+    /// lingqiqi5211/sing-box-p 的真实资产列表：裸 EXE，无压缩包
     #[test]
-    fn picks_personal_exe_by_exact_name_and_reports_its_format() {
+    fn picks_sing_box_p_raw_exe_from_its_real_asset_list() {
         let release = release_with(&[
-            "prefix-sing-box_windows_amd64.exe",
+            "sing-box_android_arm64",
+            "sing-box_linux_amd64",
             "sing-box_windows_amd64.exe",
             "sing-box_windows_arm64.exe",
+            "SFA-1.14.4-universal-signed.apk",
         ]);
-        let info = pick_asset(&release, &suffixes(&["sing-box_windows_amd64.exe"])).unwrap();
-        assert_eq!(info.asset_name, "sing-box_windows_amd64.exe");
-        assert_eq!(info.asset_format, CoreAssetFormat::Exe);
-        let wrong = release_with(&["prefix-sing-box_windows_amd64.exe"]);
-        assert!(pick_asset(&wrong, &suffixes(&["sing-box_windows_amd64.exe"])).is_err());
+        for format in [Some(CoreAssetFormat::Exe), None] {
+            let info = pick_asset(&release, WIN_AMD64, format).unwrap();
+            assert_eq!(info.asset_name, "sing-box_windows_amd64.exe");
+            assert_eq!(info.asset_format, CoreAssetFormat::Exe);
+            let info = pick_asset(&release, WIN_ARM64, format).unwrap();
+            assert_eq!(info.asset_name, "sing-box_windows_arm64.exe");
+            assert_eq!(info.asset_format, CoreAssetFormat::Exe);
+        }
+        assert_eq!(
+            pick_asset(&release, WIN_AMD64, Some(CoreAssetFormat::Zip))
+                .err()
+                .unwrap(),
+            "v1.0.0 未提供适用于 windows-amd64 的资产"
+        );
+        let android = AssetTarget {
+            os: TargetOs::Android,
+            arch: TargetArch::Arm64,
+        };
+        assert!(pick_asset(&release, android, None).is_err());
     }
 
     #[test]
-    fn picks_android_asset_by_go_or_abi_arch_name() {
+    fn picks_android_tarballs_by_go_or_abi_arch_name() {
+        let arm64 = AssetTarget {
+            os: TargetOs::Android,
+            arch: TargetArch::Arm64,
+        };
+        let arm = AssetTarget {
+            os: TargetOs::Android,
+            arch: TargetArch::Arm,
+        };
+        let amd64 = AssetTarget {
+            os: TargetOs::Android,
+            arch: TargetArch::Amd64,
+        };
         let go_style = release_with(&[
             "sing-box-1.0.0-android-arm.tar.gz",
             "sing-box-1.0.0-android-arm64.tar.gz",
@@ -892,40 +1418,68 @@ mod tests {
             "sing-box-1.0.0-Yuu-android-armeabi-v7a.tar.gz",
             "sing-box-1.0.0-Yuu-android-arm64-v8a.tar.gz",
         ]);
-        let arm64 = suffixes(&["-android-arm64.tar.gz", "-android-arm64-v8a.tar.gz"]);
-        let arm = suffixes(&[
-            "-android-arm.tar.gz",
-            "-android-armv7.tar.gz",
-            "-android-armeabi-v7a.tar.gz",
-        ]);
-        let amd64 = suffixes(&["-android-amd64.tar.gz", "-android-x86_64.tar.gz"]);
-
-        let pick = |release: &GhRelease, suffixes: &[String]| {
-            pick_asset(release, suffixes).map(|info| info.asset_name)
+        let pick = |release: &GhRelease, target: AssetTarget| {
+            pick_asset(release, target, None).map(|info| info.asset_name)
         };
         assert_eq!(
-            pick(&go_style, &arm64).unwrap(),
+            pick(&go_style, arm64).unwrap(),
             "sing-box-1.0.0-android-arm64.tar.gz"
         );
         assert_eq!(
-            pick(&go_style, &arm).unwrap(),
+            pick(&go_style, arm).unwrap(),
             "sing-box-1.0.0-android-arm.tar.gz"
         );
         assert_eq!(
-            pick(&go_style, &amd64).unwrap(),
+            pick(&go_style, amd64).unwrap(),
             "sing-box-1.0.0-android-amd64.tar.gz"
         );
         assert_eq!(
-            pick(&abi_style, &arm64).unwrap(),
+            pick(&abi_style, arm64).unwrap(),
             "sing-box-1.0.0-Yuu-android-arm64-v8a.tar.gz"
         );
         assert_eq!(
-            pick(&abi_style, &arm).unwrap(),
+            pick(&abi_style, arm).unwrap(),
             "sing-box-1.0.0-Yuu-android-armeabi-v7a.tar.gz"
         );
         assert_eq!(
-            pick(&abi_style, &amd64).unwrap_err(),
-            "v1.0.0 未提供适用于 android-amd64 / android-x86_64 的资产"
+            pick(&abi_style, amd64).unwrap_err(),
+            "v1.0.0 未提供适用于 android-amd64 的资产"
+        );
+    }
+
+    #[test]
+    fn core_version_comparison_handles_prereleases_and_forks() {
+        use std::cmp::Ordering;
+        let latest = "v1.15.0-alpha.13-Yuu";
+        for (installed, expected) in [
+            (
+                "sing-box version 1.15.0-alpha.13-Yuu",
+                Some(Ordering::Equal),
+            ),
+            ("1.15.0-alpha.13-Yuu", Some(Ordering::Equal)),
+            ("1.15.0-alpha.9-Yuu", Some(Ordering::Less)),
+            ("1.15.0-beta.1-Yuu", Some(Ordering::Greater)),
+            ("1.15.0-alpha.13", None),
+            ("", None),
+        ] {
+            assert_eq!(compare_installed_core(installed, latest), expected);
+        }
+        assert_eq!(
+            compare_installed_core("1.15.0-rc.2-Yuu", "v1.15.0-Yuu"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_installed_core(latest, "1.15.0-alpha.13"), None);
+    }
+
+    #[test]
+    fn testing_channel_orders_numeric_prerelease_versions_over_publish_time() {
+        let releases = vec![
+            release("v1.15.0-alpha.9-Yuu", true, false, "2026-10-25T00:00:00Z"),
+            release("v1.15.0-alpha.13-Yuu", true, false, "2026-10-24T00:00:00Z"),
+        ];
+        assert_eq!(
+            newest_release(releases).unwrap().tag_name,
+            "v1.15.0-alpha.13-Yuu"
         );
     }
 

@@ -26,8 +26,90 @@ pub fn default_panel_repo() -> &'static str {
     option_env!("SINGBOARD_PANEL_UPDATE_REPO").unwrap_or(DEFAULT_PANEL_REPO)
 }
 
+fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | ' '))
+}
+
+fn name_tokens(stem: &str) -> Vec<&str> {
+    stem.split(['-', '_', '.'])
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Ranks a release asset as this platform's panel exe (lower is preferred).
+/// Exact names come first: our `singboard.exe`, then upstream-style
+/// `singboard-windows-x64.exe`; other `singboard*.exe` names are matched by
+/// their architecture tokens. Service / updater / installer exes never match.
+fn panel_asset_rank(name: &str, arch: &str) -> Option<u8> {
+    if !valid_remote_name(name) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let exact: &[&str] = match arch {
+        "x86_64" => &[
+            PANEL_ASSET,
+            "singboard-windows-x64.exe",
+            "singboard-windows-amd64.exe",
+            "singboard-native-windows-x64.exe",
+        ],
+        "aarch64" => &[
+            "singboard-windows-arm64.exe",
+            "singboard-native-windows-arm64.exe",
+        ],
+        _ => return None,
+    };
+    if let Some(rank) = exact.iter().position(|n| lower == *n) {
+        return Some(rank as u8);
+    }
+    let stem = lower.strip_suffix(".exe")?;
+    if !stem.starts_with("singboard") {
+        return None;
+    }
+    let tokens = name_tokens(stem);
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "service" | "updater" | "setup" | "installer"))
+    {
+        return None;
+    }
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(t));
+    match arch {
+        "x86_64" => {
+            if stem.contains("x86_64") || has(&["x64", "amd64"]) {
+                Some(10)
+            } else if !has(&[
+                "arm64", "aarch64", "arm", "armv7", "386", "x86", "i686", "ia32",
+            ]) {
+                Some(11)
+            } else {
+                None
+            }
+        }
+        // Before arm64 builds existed the plain exe was the only Windows asset.
+        _ if has(&["arm64", "aarch64"]) => Some(10),
+        _ if lower == PANEL_ASSET => Some(11),
+        _ => None,
+    }
+}
+
+fn pick_panel_asset<'a>(assets: &'a [GhAsset], arch: &str) -> Option<&'a GhAsset> {
+    assets
+        .iter()
+        .filter_map(|asset| panel_asset_rank(&asset.name, arch).map(|rank| (rank, asset)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, asset)| asset)
+}
+
 fn validate_panel_asset_url(panel_repo: &str, asset_url: &str) -> Result<(), String> {
-    crate::update::validate_panel_asset_url(asset_url, panel_repo, PANEL_ASSET)
+    let name = asset_url.rsplit('/').next().unwrap_or_default();
+    if panel_asset_rank(name, std::env::consts::ARCH).is_none() {
+        return Err("面板下载地址不属于受信任的发布源".into());
+    }
+    crate::update::validate_panel_asset_url(asset_url, panel_repo, name)
 }
 
 #[derive(Serialize)]
@@ -75,11 +157,8 @@ async fn latest_panel_release(
 }
 
 fn panel_asset(release: &GhRelease) -> Result<&GhAsset, String> {
-    release
-        .assets
-        .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case(PANEL_ASSET))
-        .ok_or_else(|| format!("该版本未提供 {} 资产", PANEL_ASSET))
+    pick_panel_asset(&release.assets, std::env::consts::ARCH)
+        .ok_or_else(|| format!("{} 尚未发布适用于当前系统的面板 EXE", release.tag_name))
 }
 
 /// Compares the latest `panel_repo` release with `current_version`; when they
@@ -446,6 +525,67 @@ mod tests {
             PANEL_ASSET
         );
         assert!(validate_panel_asset_url(default_panel_repo(), &url).is_ok());
+    }
+
+    #[test]
+    fn accepts_upstream_style_panel_asset_name() {
+        let url = format!(
+            "https://github.com/{}/releases/download/v5.1.6/singboard-windows-x64.exe",
+            default_panel_repo(),
+        );
+        if std::env::consts::ARCH == "x86_64" {
+            assert!(validate_panel_asset_url(default_panel_repo(), &url).is_ok());
+        }
+        let service = url.replace("singboard-windows-x64.exe", "singboard-service.exe");
+        assert!(validate_panel_asset_url(default_panel_repo(), &service).is_err());
+    }
+
+    fn assets(names: &[&str]) -> Vec<GhAsset> {
+        names
+            .iter()
+            .map(|name| GhAsset {
+                name: name.to_string(),
+                url: String::new(),
+                browser_download_url: String::new(),
+                size: 1,
+                digest: None,
+            })
+            .collect()
+    }
+
+    fn picked(names: &[&str], arch: &str) -> Option<String> {
+        pick_panel_asset(&assets(names), arch).map(|asset| asset.name.clone())
+    }
+
+    #[test]
+    fn panel_asset_matches_our_and_upstream_names() {
+        let x64 = "x86_64";
+        assert_eq!(picked(&["singboard.exe"], x64).as_deref(), Some("singboard.exe"));
+        assert_eq!(
+            picked(&["singboard-service.exe", "singboard-windows-x64.exe"], x64).as_deref(),
+            Some("singboard-windows-x64.exe")
+        );
+        assert_eq!(
+            picked(&["singboard-windows-x64.exe", "singboard.exe"], x64).as_deref(),
+            Some("singboard.exe")
+        );
+        assert_eq!(
+            picked(&["singboard-service.exe", "singboard-5.1.0-win-amd64.exe"], x64).as_deref(),
+            Some("singboard-5.1.0-win-amd64.exe")
+        );
+        assert_eq!(
+            picked(&["singboard-service.exe", "singboard-windows-arm64.exe"], x64),
+            None
+        );
+        assert_eq!(picked(&["singboard setup.exe", "other.exe"], x64), None);
+
+        let arm = "aarch64";
+        assert_eq!(
+            picked(&["singboard.exe", "singboard-windows-arm64.exe"], arm).as_deref(),
+            Some("singboard-windows-arm64.exe")
+        );
+        assert_eq!(picked(&["singboard.exe"], arm).as_deref(), Some("singboard.exe"));
+        assert_eq!(picked(&["singboard-windows-x64.exe"], arm), None);
     }
 
     #[test]

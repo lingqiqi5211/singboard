@@ -3,8 +3,8 @@ use super::{SERVICE_NAME, elevation, helper, runtime, scm};
 use crate::CoreContext;
 use std::path::Path;
 
-static STARTUP_SYNC: tokio::sync::OnceCell<Result<String, String>> =
-    tokio::sync::OnceCell::const_new();
+/// 只缓存成功结果：取消或失败后允许稍后重试，互斥锁保证同一时刻只有一次提权请求
+static STARTUP_SYNC: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
 
 pub fn legacy_service_name(data_dir: &Path) -> Result<Option<String>, String> {
     use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
@@ -51,36 +51,35 @@ pub fn current_service_name(data_dir: &Path) -> Result<String, String> {
 }
 
 pub async fn sync(ctx: &CoreContext) -> Result<String, String> {
-    // Cache cancellation/failure too: the second WebView and status polling
-    // must not immediately request another elevation in the same app session.
-    STARTUP_SYNC
-        .get_or_init(|| async {
-            let data_dir = ctx.data_dir.clone();
-            let operation = tokio::task::spawn_blocking(move || {
-                if scm::query_service_status(SERVICE_NAME)?.state == "not_installed" {
-                    return Ok::<_, String>(
-                        legacy_service_name(&data_dir)?
-                            .map(|service| elevation::Operation::Migrate { service }),
-                    );
-                }
-                Ok(match helper::sync_needed(SERVICE_NAME)? {
-                    helper::SyncNeed::UpToDate => None,
-                    _ => Some(elevation::Operation::Sync {
-                        service: SERVICE_NAME.into(),
-                    }),
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            if let Some(operation) = operation {
-                let result = elevation::request(ctx, operation).await?;
-                Ok(result.as_str().unwrap_or("updated").to_string())
-            } else {
-                Ok("ok".into())
-            }
+    let mut guard = STARTUP_SYNC.lock().await;
+    if let Some(cached) = guard.as_ref() {
+        return Ok(cached.clone());
+    }
+    let data_dir = ctx.data_dir.clone();
+    let operation = tokio::task::spawn_blocking(move || {
+        if scm::query_service_status(SERVICE_NAME)?.state == "not_installed" {
+            return Ok::<_, String>(
+                legacy_service_name(&data_dir)?
+                    .map(|service| elevation::Operation::Migrate { service }),
+            );
+        }
+        Ok(match helper::sync_needed(SERVICE_NAME)? {
+            helper::SyncNeed::UpToDate => None,
+            _ => Some(elevation::Operation::Sync {
+                service: SERVICE_NAME.into(),
+            }),
         })
-        .await
-        .clone()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let outcome = if let Some(operation) = operation {
+        let result = elevation::request(ctx, operation).await?;
+        result.as_str().unwrap_or("updated").to_string()
+    } else {
+        "ok".into()
+    };
+    *guard = Some(outcome.clone());
+    Ok(outcome)
 }
 
 pub fn migrate(
@@ -95,11 +94,16 @@ pub fn migrate(
         return Err("服务安装状态已变化，请重新打开面板后重试迁移".into());
     }
     let previous = runtime::Snapshot::read(old_name)?;
-    let snapshot = runtime::capture(
-        &previous.source_core,
-        &previous.source_config,
-        &previous.working_dir,
-    )?;
+    // 源配置已被删除时，用旧服务的运行配置副本迁移
+    let source_config = if previous.config != previous.source_config
+        && !previous.source_config.exists()
+        && previous.config.is_file()
+    {
+        &previous.config
+    } else {
+        &previous.source_config
+    };
+    let snapshot = runtime::capture(&previous.source_core, source_config, &previous.working_dir)?;
     let was_running = matches!(
         scm::query_service_status(old_name)?.state.as_str(),
         "running" | "starting"
@@ -164,7 +168,7 @@ pub fn configure(
         .flatten();
     let previous_image = helper::service_image_path(service);
     let was_running = matches!(status.state.as_str(), "running" | "starting");
-    if was_running {
+    if was_running || status.state == "stopping" {
         scm::stop_service(service)?;
     }
     let mut created = false;
@@ -229,8 +233,13 @@ pub fn start_with_snapshot(
     } else {
         service
     };
-    if !restart && scm::query_service_status(service)?.state == "running" {
-        return Ok(());
+    if !restart {
+        match scm::query_service_status(service)?.state.as_str() {
+            "running" => return Ok(()),
+            // 正在启动时等待其稳定，而不是重新部署
+            "starting" => return scm::start_service(service),
+            _ => {}
+        }
     }
     let current = runtime::Snapshot::read(service)?;
     let snapshot = current.refresh_config()?;

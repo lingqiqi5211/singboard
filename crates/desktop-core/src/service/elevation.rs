@@ -216,7 +216,20 @@ pub fn run_child(name: &str, parent_pid: u32, helper_exe: &'static [u8]) -> Resu
         .build()
         .map_err(io_error)?
         .block_on(async {
-            let mut pipe = ClientOptions::new().open(name).map_err(io_error)?;
+            // 管道实例忙（ERROR_PIPE_BUSY 231）时短暂重试
+            let mut pipe = {
+                let mut attempts = 0u32;
+                loop {
+                    match ClientOptions::new().open(name) {
+                        Ok(pipe) => break pipe,
+                        Err(e) if e.raw_os_error() == Some(231) && attempts < 10 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
+            };
             if ipc::server_pid(&pipe).map_err(io_error)? != parent_pid {
                 return Err("管理端点进程不匹配".into());
             }
@@ -261,9 +274,14 @@ fn absolute(path: &Path) -> Result<(), String> {
 fn valid_service(name: &str) -> bool {
     !name.is_empty()
         && name.encode_utf16().count() <= 256
-        && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '"'))
+        // PowerShell 会把弯单引号当作字符串定界符，一并拒绝
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\' | '"' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'
+                )
+        })
 }
 
 fn validate(request: &Request) -> Result<(), String> {
@@ -444,10 +462,18 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
             hash,
         } => {
             use sha2::{Digest, Sha256};
-            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-            if format!("{:x}", Sha256::digest(&bytes)) != hash {
-                return Err("面板更新文件已发生变化".into());
+            // 固定源/目标目录链，拒绝符号链接与重解析点，防止校验后被替换
+            let _source_dir =
+                super::protected::Directory::pin(source.parent().ok_or("更新源目录无效")?)?;
+            let _target_dir =
+                super::protected::Directory::pin(target.parent().ok_or("面板目录无效")?)?;
+            runtime::require_regular_source(&source)?;
+            runtime::require_regular_source(&target)?;
+            let bytes = std::fs::read(&source).map_err(|e| format!("读取更新文件失败: {e}"))?;
+            if format!("{:x}", Sha256::digest(&bytes)) != hash.to_ascii_lowercase() {
+                return Err("下载的 EXE 已发生变化".into());
             }
+            // overwrite_bytes_with_backup 内部已对占用重试
             crate::self_update::overwrite_bytes_with_backup(&bytes, &target)
                 .map_err(|e| e.to_string())?;
         }
