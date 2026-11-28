@@ -1,6 +1,11 @@
 [workspace]
-members = ["crates/core", "crates/desktop-core", "crates/service-host", "apps/windows"]
+members = ["crates/core", "crates/desktop-core", "crates/service-host", "apps/windows", "crates/gpui-pre", "crates/gpui-pre-platform"]
 resolver = "2"
+
+# gpui-kit 0.11 always pulls gpui-pre and gpui-pre-platform; point it at gpui-fast so only one gpui is built and linked.
+[patch.crates-io]
+gpui-pre = { path = "crates/gpui-pre" }
+gpui-pre-platform = { path = "crates/gpui-pre-platform" }
 
 [profile.release]
 strip = true
