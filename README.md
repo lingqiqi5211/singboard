@@ -1,13 +1,13 @@
 # Singboard
 
-This fork tracks [Yuu518/singboard](https://github.com/Yuu518/singboard) and publishes builds at [lingqiqi5211/singboard Releases](https://github.com/lingqiqi5211/singboard/releases). Windows retains the personal sing-box-p update source, editor reload fixes, and topology redraw optimization.
+This fork tracks [Yuu518/singboard](https://github.com/Yuu518/singboard) and publishes builds at [lingqiqi5211/singboard Releases](https://github.com/lingqiqi5211/singboard/releases). Windows ships the fork's own GPUI panel; both platforms keep the personal sing-box-p core update source.
 
-`Singboard` is a sing-box dashboard with a native Rust/GPUI interface on Windows and a Tauri 2/Vue 3 interface on Android.
+`Singboard` is a sing-box dashboard with a native Rust/GPUI interface on Windows and a Flutter interface on Android.
 
 - **Windows panel**: Clash API visualization, config profile management, Windows service control, and core/panel updates.
 - **Android app**: a remote panel for any reachable Clash API, which can also run a local core on rooted devices.
 
-The two apps use the same Clash API and share Rust backend code. Android has its own touch layout and bottom navigation.
+Both apps talk to the same Clash API. Android uses the shared `singboard-core` crate through FFI; the Windows panel has its own backend crate (`singboard-desktop-core`).
 
 ## Windows features
 
@@ -115,17 +115,20 @@ The two apps use the same Clash API and share Rust backend code. Android has its
   - Clash API URL and secret
   - Optionally, a sing-box working directory for root mode
   - Can be skipped and finished later in Settings
-- **Overview** (opens first): the shared page described above
+- **Overview** (opens first): traffic wave, connection/memory trends, exit IPs, site latencies, and connection topology
   - Root mode adds the core version, restart and power buttons, the core process's CPU usage and resident memory, and asks for a working directory when none is set
   - Remote mode shows the endpoint name, and points to the Clash API settings when the core cannot be reached
-- **Proxies, Connections, Logs, Rules**: the shared pages described above. Each page shows a clear state when the core is stopped, the Clash API is unreachable, or the secret is wrong
+- **Proxies, Connections, Logs, Rules**: full native Flutter pages powered by `singboard-core`. Each page shows a clear state when the core is stopped, the Clash API is unreachable, or the secret is wrong
+- **Config** (root mode, from Settings):
+  - Manage remote sing-box JSON subscriptions (with optional auto-update) and edit local or root config files
+  - Whole-file or top-level module JSON/JSONC editing, formatting, `sing-box check` validation, and `.bak` restore
 - **Settings**
   - Core and service (root mode):
     - Start, restart and stop
     - Working directory detection
     - Start on boot
   - Clash API endpoints, network test URLs, DNS query tool
-  - Theme, glass tint slider, custom wallpaper, page swiping
+  - Theme, glass tint slider, custom wallpaper with image editor (crop, rotate, mirror), page swiping
   - Core updates (root mode) and app updates
 - **Remote mode** (no root required)
   - Connects to sing-box running on a router, a PC or another app
@@ -145,9 +148,9 @@ The two apps use the same Clash API and share Rust backend code. Android has its
     - Without an existing core, it installs to `bin/sing-box` (or `sing-box` in the working directory)
   - Every root operation goes through one long-lived `su` shell, so the root manager prompts once
 - **In-app updates**
-  - Checks `lingqiqi5211/singboard` releases on startup (can be disabled)
-  - Downloads the APK for the device ABI, verifies its SHA-256 digest, then opens the system installer
-  - Same download order as Windows: release link first, GitHub API as fallback, or the API first when a GitHub token is set
+  - Checks `lingqiqi5211/singboard` releases on startup (can be disabled), including same-version SHA-256 mismatch detection
+  - Downloads the APK for the device ABI, verifies its SHA-256 digest and package signature, then opens the system installer
+  - Same download order as Windows: optional mirror first, then release link and GitHub API (or API first when a GitHub token is set)
 
 ### Root layout
 
@@ -168,96 +171,45 @@ Each time the app starts the core, it rewrites the service script with the detec
 
 ## Tech Stack
 
-- Windows UI: Rust, GPUI and gpui-component
-- Android frontend: `Vue 3`, `TypeScript`, `Vite`, `TailwindCSS`, `DaisyUI`, `ECharts`, `CodeMirror 6`
-- Backend: shared Rust crate, with Tauri 2 command bindings for Android
-- Platforms: `Windows` (with Windows Service integration) and `Android` (remote panel, plus root mode)
+- Windows UI: `Rust`, `GPUI` and `gpui-component`, backed by `singboard-desktop-core` (with Windows Service integration)
+- Android UI: `Flutter` (`Dart` + Rust FFI to `singboard-core`), remote panel plus root mode
 
 ## Requirements
 
-- Node.js 18+ (CI uses Node.js 24)
-- `pnpm`
 - Rust stable (recommended via `rustup`)
 - Windows C++ Build Tools (MSVC)
 - For Android:
-  - JDK 17+
-  - Android SDK with platform 36 and build-tools 36
-  - NDK r30
-  - `ANDROID_HOME` and `NDK_HOME` set
+  - Flutter SDK 3.47+ (Dart 3.13+)
+  - JDK 21
+  - Android SDK with `platforms;android-36` and `build-tools;36.0.0`
+  - Android NDK r28+ (default path `$ANDROID_HOME/ndk/28.2.13676358`, or set `ANDROID_NDK_HOME`)
+  - `ANDROID_HOME` set
   - Rust targets `aarch64-linux-android` and `armv7-linux-androideabi`
-
-## Development
-
-Install dependencies:
-
-```bash
-pnpm install
-```
-
-Run frontend only:
-
-```bash
-pnpm dev
-```
-
-Run desktop app in development mode:
-
-```bash
-pnpm desktop:dev
-```
-
-Run the Android app on a connected device or emulator:
-
-```bash
-pnpm tauri android dev
-```
-
-For Vue builds, the Tauri CLI sets `TAURI_ENV_PLATFORM` to select the frontend platform. The Windows GPUI executable builds directly with Cargo.
-
-- Shared logic (API, stores, bridges, utilities) and the shared pages live in `src/`.
-- The Android shell, the Settings page, and Android-only components live in `src/android/`.
-
-To preview the Android interface in a desktop browser, run `TAURI_ENV_PLATFORM=android pnpm dev`.
-
-Run tests for both platforms:
-
-```bash
-pnpm test
-```
 
 ## Build
 
-Build frontend:
+Build the Windows app:
 
-```bash
-pnpm build
+```powershell
+pwsh scripts/build.ps1 -Platform Windows
 ```
 
-Build desktop app:
+Build the Android APKs:
 
-```bash
-pnpm desktop:build
+```powershell
+pwsh scripts/build.ps1 -Platform Android
 ```
 
-Build Android APKs:
+Outputs are written to `dist/`:
 
-```bash
-pnpm tauri android build --apk --split-per-abi --target aarch64 armv7
-```
+- Windows writes `singboard.exe`.
+- Android writes `singboard-arm64-v8a.apk` and `singboard-armeabi-v7a.apk`. Release signing uses `SINGBOARD_ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` (required with `-ReleaseAssets`).
+- All build caches (Cargo, Pub, Gradle and Android staging) are kept under `.build-deps/`.
 
-APKs are written to `src-tauri/gen/android/app/build/outputs/apk/<abi>/release/`. Release builds are signed when `src-tauri/gen/android/keystore.properties` exists:
-
-```properties
-storeFile=release.jks
-storePassword=...
-keyAlias=...
-keyPassword=...
-```
-
-The Windows build produces one distributable file, `src-tauri/target/release/singboard.exe`. It is the panel (GUI) with the service host embedded.
+The Windows build produces one self-contained executable with the service host embedded.
 
 - **Service host**
-  - It is a standalone crate (`src-tauri/service-host/`), but its executable bytes are embedded into `singboard.exe` at build time.
+  - It is a standalone crate (`crates/service-host/`), embedded into `singboard.exe` at build time.
   - An elevated install creates `%ProgramFiles%\singboard-service\` and places there:
     - `singboard.service`
     - Approved copies of the core, its adjacent DLLs and the configuration
@@ -270,16 +222,17 @@ The Windows build produces one distributable file, `src-tauri/target/release/sin
   - Existing services are migrated through the startup elevation request.
   - A change in the service-host version also requests a component refresh.
 - **Building the helper**
-  - Both development and release panels embed the release helper. The desktop build script builds the helper before compiling the panel.
-  - If you build Rust directly, first run `cargo build --release -p singboard-service` from `src-tauri/`.
-  - Avoid `--workspace`: it can build the panel before the helper payload exists, and it can unify dependency features differently.
+  - `scripts/build.ps1 -Platform Windows` builds `singboard-service` first and passes `SINGBOARD_SERVICE_HOST` when compiling `singboard-gpui`.
+  - If you build Rust directly, first run `cargo build --release -p singboard-service` from the repository root; the panel then embeds `target/release/singboard-service.exe`.
 
 ## Releases
 
-The `Build` workflow runs when a `v*` tag is pushed. It can also be started manually with an existing version tag.
+Pushing a `v*` tag runs `Trigger Release Build`, which dispatches the `Build` workflow for that tag. `Build` can also be started manually with an existing tag.
 
-- It builds the selected tag and validates that its commit and package version match before publishing.
+- The tag must match the versions in `apps/windows/Cargo.toml`, `crates/core/Cargo.toml` and `apps/android/pubspec.yaml`.
 - It publishes `singboard.exe` to that tag's release, with `singboard-arm64-v8a.apk` and `singboard-armeabi-v7a.apk` when Android signing is configured.
+- Panel self-update checks the releases of the repository that built it (`SINGBOARD_PANEL_UPDATE_REPO`, default `lingqiqi5211/singboard`).
+- `Build And Upload To Telegram` builds `singboard.exe` on pushes to `master` and on tags, and sends it to the Telegram chat set by `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 Repository secrets:
 
@@ -298,30 +251,32 @@ Android APKs are built only when all four `ANDROID_*` secrets are set. Without t
 
 ```text
 .
-├─ src/                 # Vue frontend: shared logic and pages, Windows shell
-│  └─ android/          # Android shell, Settings page, components
-├─ src-tauri/           # Rust + Tauri commands
-│  ├─ desktop/          # Windows GPUI application
-│  ├─ core/             # Shared service, configuration, network and update code
-│  ├─ src/              # Tauri command bindings and Android integration
-│  ├─ service-host/     # Windows service host, embedded into singboard.exe
-│  ├─ scripts/          # Android service and boot scripts
-│  └─ gen/android/      # Android Gradle project
-├─ public/
-├─ package.json
-└─ src-tauri/tauri.conf.json
+├─ .github/workflows/
+│  ├─ release-trigger.yml     # Dispatches Build for pushed v* tags
+│  ├─ build.yml               # Windows and Android release build
+│  └─ build-and-telegram.yml  # Windows build sent to Telegram
+├─ Cargo.toml                 # Rust workspace
+├─ scripts/
+│  └─ build.ps1               # Local Windows and Android build script
+├─ apps/
+│  ├─ windows/                # Windows GPUI panel
+│  └─ android/                # Android Flutter app, shaders, icons and Kotlin host
+└─ crates/
+   ├─ core/                   # Shared Rust core used by Android through FFI
+   ├─ desktop-core/           # Windows panel backend: service, config, network and update code
+   └─ service-host/           # Windows service host, embedded into singboard.exe
 ```
 
 ## Configuration and Data
 
-- **Default landing page**: `/proxies` on Windows, `/home` on Android
-- **Android settings**: saved in localStorage. Custom wallpapers are saved in IndexedDB
-- **Windows settings**: `%APPDATA%\singboard\desktop.json` stores appearance and window preferences. `panel-config.json` stores profiles and API endpoints. On first launch, enter the Clash API secret from the old WebView panel in the setup wizard.
+- **Default landing page**: `/proxies` on Windows
+- **Windows settings**: `%APPDATA%\singboard\desktop.json` stores appearance and window preferences. `panel-config.json` stores profiles and API endpoints.
 - **Windows config files**: `%APPDATA%\singboard\` holds:
   - `running-config.json`, the configuration the core actually reads
   - `Remote Config\`, the downloaded remote profiles
 - **Windows protected service runtime**: `%ProgramFiles%\singboard-service\`
-- **Android package name**: `io.github.Yuu518.singboard` (Android 8.0+)
+- **Android package name**: `io.github.Yuu518.singboard` (Android 8.0+ / API 26+)
+  - App-private storage (`filesDir`) stores `native-settings.json`, `wallpaper.png`, remote subscriptions, and staged `updates/` APKs
 
 ## Notes
 

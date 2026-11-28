@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/core", "crates/desktop-core", "crates/service-host", "apps/windows"]
+resolver = "2"
+
+[profile.release]
+strip = true
+panic = "abort"
+
+[profile.windows-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+panic = "abort"

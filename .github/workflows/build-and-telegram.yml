@@ -8,107 +8,61 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    name: Build ${{ matrix.channel }}
+    name: Build Windows app
     runs-on: windows-latest
     env:
       SINGBOARD_PANEL_UPDATE_REPO: ${{ github.repository }}
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - channel: portable
-            bundle: ""
-          - channel: nsis
-            bundle: nsis
-          - channel: msi
-            bundle: msi
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.20.0
-          run_install: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Setup Rust toolchain
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            src-tauri -> src-tauri/target
+          targets: x86_64-pc-windows-msvc
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Install WiX Toolset
-        if: matrix.channel == 'msi'
-        run: choco install wixtoolset -y
-
-      - name: Build GPUI panel
-        run: ./src-tauri/scripts/build-desktop.ps1
-
-      - name: Package installer
-        if: matrix.bundle != ''
-        run: pnpm tauri bundle --ci --no-binary-patching --bundles ${{ matrix.bundle }}
-
-      - name: Collect channel files
+      - name: Configure Rust linker
         shell: pwsh
         run: |
-          $channel = "${{ matrix.channel }}"
-          $outDir = Join-Path $PWD "out"
-          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-
-          switch ($channel) {
-            "portable" {
-              $files = @(Get-ChildItem -Path "src-tauri/target/release" -File | Where-Object {
-                $_.Name -ieq "singboard.exe"
-              })
-              break
-            }
-            "nsis" {
-              $files = @(Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
-                $_.Extension.ToLowerInvariant() -eq ".exe"
-              })
-              break
-            }
-            "msi" {
-              $files = @(Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
-                $_.Extension.ToLowerInvariant() -eq ".msi"
-              })
-              break
-            }
-            default {
-              throw "Unsupported channel: $channel"
-            }
+          $sysroot = (rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
+          if (Test-Path -LiteralPath $lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" >> $env:GITHUB_ENV
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Ctarget-feature=+crt-static -Clinker-flavor=lld-link" >> $env:GITHUB_ENV
+          } else {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-Ctarget-feature=+crt-static" >> $env:GITHUB_ENV
           }
 
-          if ($files.Count -eq 0) {
-            throw "No files found for channel: $channel"
-          }
-
-          foreach ($file in $files) {
-            Copy-Item -Path $file.FullName -Destination $outDir -Force
-          }
-
-      - name: Upload channel artifact
-        uses: actions/upload-artifact@v4
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2.9.2
         with:
-          name: singboard-${{ matrix.channel }}-${{ github.run_number }}
+          key: telegram-x86_64-pc-windows-msvc
+          env-vars: CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+          cache-on-failure: true
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cargo build --locked --profile windows-release --target x86_64-pc-windows-msvc -p singboard-service
+          if ($LASTEXITCODE -ne 0) { throw "building singboard-service.exe failed" }
+          $hostExe = Join-Path $env:RUNNER_TEMP "singboard-service.exe"
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/windows-release/singboard-service.exe -Destination $hostExe -Force
+          $env:SINGBOARD_SERVICE_HOST = $hostExe
+          cargo build --locked --profile windows-release --target x86_64-pc-windows-msvc -p singboard-gpui
+          if ($LASTEXITCODE -ne 0) { throw "building singboard.exe failed" }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/windows-release/singboard.exe -Destination out/singboard.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: singboard-${{ github.run_number }}
           if-no-files-found: error
           path: out/*
 
@@ -116,42 +70,26 @@ jobs:
     name: Upload To Telegram
     runs-on: windows-latest
     needs: build
-    permissions:
-      contents: read
 
     steps:
-      - name: Download all channel artifacts
-        uses: actions/download-artifact@v4
+      - name: Download artifact
+        uses: actions/download-artifact@v8.0.1
         with:
           path: telegram-artifacts
-          pattern: singboard-*-${{ github.run_number }}
+          pattern: singboard-${{ github.run_number }}
           merge-multiple: true
 
-      - name: Validate Telegram secrets
+      - name: Upload to Telegram group
         shell: pwsh
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN)) {
-            throw "Missing secret: TELEGRAM_BOT_TOKEN"
-          }
+          if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN)) { throw "Missing secret: TELEGRAM_BOT_TOKEN" }
+          if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) { throw "Missing secret: TELEGRAM_CHAT_ID" }
 
-          if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) {
-            throw "Missing secret: TELEGRAM_CHAT_ID"
-          }
-
-      - name: Upload artifacts to Telegram group
-        shell: pwsh
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
           $files = @(Get-ChildItem -Path "telegram-artifacts" -Recurse -File | Sort-Object FullName)
-
-          if ($files.Count -eq 0) {
-            throw "No artifact files found to upload"
-          }
+          if ($files.Count -eq 0) { throw "No artifact files found to upload" }
 
           $repo = "${{ github.repository }}"
           $ref = "${{ github.ref_name }}"
@@ -162,24 +100,16 @@ jobs:
           for ($i = 0; $i -lt $files.Count; $i++) {
             $file = $files[$i]
             $name = $file.Name
-
+            $path = $file.FullName
             if ($i -eq ($files.Count - 1)) {
-              $tempFile = Join-Path $env:RUNNER_TEMP ("tg-" + [guid]::NewGuid().ToString() + "-" + $name)
-              Copy-Item -Path $file.FullName -Destination $tempFile -Force
-
+              # The last file carries the build info as an appended footer.
+              $path = Join-Path $env:RUNNER_TEMP ("tg-" + [guid]::NewGuid().ToString() + "-" + $name)
+              Copy-Item -Path $file.FullName -Destination $path -Force
               $footer = "`r`n-----BUILD-INFO-----`r`nrepo=$repo`r`nref=$ref`r`nsha=$sha`r`nrun=$runUrl`r`nbuild_time_utc=$buildTime`r`n-----END-BUILD-INFO-----`r`n"
               $footerBytes = [System.Text.Encoding]::UTF8.GetBytes($footer)
-              $stream = [System.IO.File]::Open($tempFile, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-              try {
-                $stream.Write($footerBytes, 0, $footerBytes.Length)
-              }
-              finally {
-                $stream.Dispose()
-              }
-
-              curl.exe --fail --silent --show-error -X POST "https://api.telegram.org/bot$env:TELEGRAM_BOT_TOKEN/sendDocument" -F "chat_id=$env:TELEGRAM_CHAT_ID" -F "document=@$tempFile;filename=$name" | Out-Null
+              $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+              try { $stream.Write($footerBytes, 0, $footerBytes.Length) } finally { $stream.Dispose() }
             }
-            else {
-              curl.exe --fail --silent --show-error -X POST "https://api.telegram.org/bot$env:TELEGRAM_BOT_TOKEN/sendDocument" -F "chat_id=$env:TELEGRAM_CHAT_ID" -F "document=@$($file.FullName);filename=$name" | Out-Null
-            }
+            curl.exe --fail --silent --show-error -X POST "https://api.telegram.org/bot$env:TELEGRAM_BOT_TOKEN/sendDocument" -F "chat_id=$env:TELEGRAM_CHAT_ID" -F "document=@$path;filename=$name" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Telegram upload failed for $name" }
           }
