@@ -429,6 +429,7 @@ impl Rules {
             .flex_1()
             .min_h_0()
             .gap(px(14.))
+            .child(self.providers_scroll.driver())
             .child(
                 ui::panel(cx)
                     .id("rules-providers")
@@ -436,6 +437,7 @@ impl Rules {
                     .w(px(320.))
                     .h_full()
                     .overflow_y_scroll()
+                    .track_scroll(self.providers_scroll.handle())
                     .child(list),
             )
             .child(div().flex_1().min_w_0().h_full().child(detail))
@@ -594,7 +596,7 @@ impl Rules {
                 )
             })
             .when(count > 0, |d| {
-                d.child(
+                d.child(self.entries_scroll.driver()).child(
                     uniform_list("rule-detail-entries", count, move |range, _, _| {
                         range
                             .map(|i| {
@@ -610,6 +612,7 @@ impl Rules {
                     })
                     .when(fill, |d| d.flex_1().min_h(px(60.)))
                     .when(!fill, |d| d.h(px(20. * count.min(8) as f32)))
+                    .track_scroll(self.entries_scroll.list())
                     .w_full(),
                 )
             })
@@ -685,7 +688,7 @@ impl Render for Rules {
                 .pb(px(24.))
                 .h_full()
                 .flex_1()
-                .when(!sets || narrow, |d| d.overflow_y_scroll())
+                .when(!sets || narrow, |d| d.overflow_y_scroll().track_scroll(self.main_scroll.handle()))
                 .child(
                     ui::row()
                         .flex_wrap()
@@ -812,6 +815,7 @@ impl Render for Rules {
             .min_h_0()
             .flex()
             .overflow_hidden()
+            .child(self.main_scroll.driver())
             .child(main)
     }
 }

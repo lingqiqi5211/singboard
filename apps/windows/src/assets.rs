@@ -15,7 +15,7 @@ static ICONS: &[(&str, &[u8])] = icons![
     "chevron-right", "circle-alert", "circle-check", "circle-x", "clock-3", "command", "copy",
     "cpu", "download", "external-link", "eye", "eye-off", "file-code", "folder-open", "funnel",
     "gauge", "globe", "image", "info", "layers", "layout-dashboard", "list-filter", "lock",
-    "minus", "monitor", "moon", "network", "pause", "pin", "pin-off", "play", "plus", "power",
+    "minus", "monitor", "moon", "network", "panel-left-close", "panel-left-open", "pause", "pin", "pin-off", "play", "plus", "power",
     "redo-2", "refresh-cw", "rotate-ccw", "save", "scroll-text", "search", "server", "settings",
     "shield-check", "sliders-horizontal", "square", "sun", "trash", "triangle-alert", "undo-2",
     "upload", "wand-sparkles", "x", "zap",

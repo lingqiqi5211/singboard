@@ -1,7 +1,13 @@
+use std::{
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, HoverListenerMode, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px,
+    div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_kit::component::input::Input;
 
@@ -18,6 +24,13 @@ use crate::{
 };
 
 const LIST_W: f32 = 296.;
+/// Vertical space between node card rows.
+const ROW_GAP: f32 = 10.;
+/// Vertical space between group rows.
+const GROUP_GAP: f32 = 3.;
+/// Cards rendered after this long since the group or sort changed skip the entrance, so
+/// rows scrolled back into the virtual list do not fade in again.
+const ENTRANCE_WINDOW: Duration = Duration::from_millis(700);
 
 fn group_kind(p: &Proxy) -> &str {
     match p.kind.to_ascii_lowercase().as_str() {
@@ -80,7 +93,7 @@ impl Proxies {
             .child(
                 ui::row().gap(px(4.)).children(
                     [
-                        (Tab::Groups, "代理组", self.groups().len()),
+                        (Tab::Groups, "代理组", self.group_count()),
                         (Tab::Providers, "代理集", self.providers.len()),
                     ]
                     .into_iter()
@@ -99,8 +112,10 @@ impl Proxies {
                             .when(on, |d| d.font_weight(FontWeight::MEDIUM))
                             .when(!on, |d| d.hover(move |s| s.bg(t.hover).text_color(t.text)))
                             .on_click(cx.listener(move |p, _, _, cx| {
-                                p.tab = tab;
-                                cx.notify();
+                                if p.tab != tab {
+                                    p.tab = tab;
+                                    cx.notify();
+                                }
                             }))
                             .child(label)
                             .child(
@@ -182,6 +197,13 @@ impl Proxies {
             .when(!on, |d| d.hover(move |s| s.bg(t.hover)))
             .on_click(cx.listener(move |p, _, _, cx| {
                 if p.selected != pick {
+                    let groups = p.groups();
+                    let at = |name: &str| groups.iter().position(|(g, _)| g.as_str() == name);
+                    let dy = match (at(&p.selected), at(&pick)) {
+                        (Some(from), Some(to)) => motion::list_dir(from, to, 10.),
+                        _ => 10.,
+                    };
+                    p.detail_dy = dy;
                     p.selected.clone_from(&pick);
                     prefs::set_ui(cx, super::GROUP_KEY, &pick);
                 }
@@ -227,9 +249,16 @@ impl Proxies {
                             )
                             .children(pill),
                     )
-                    .when(counts.iter().sum::<usize>() > 0, |d| {
-                        d.child(div().pt(px(3.)).child(parts::health_bar(counts, &t)))
-                    }),
+                    // The bar's slot is kept even when empty: the virtual list needs every
+                    // row as tall as the first.
+                    .child(
+                        div()
+                            .pt(px(3.))
+                            .h(px(7.))
+                            .when(counts.iter().sum::<usize>() > 0, |d| {
+                                d.child(parts::health_bar(counts, &t))
+                            }),
+                    ),
             );
         motion::toggle(
             row,
@@ -248,7 +277,7 @@ impl Proxies {
 
     fn groups_view(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tk(cx);
-        if self.groups().is_empty() {
+        if self.group_count() == 0 {
             self.set_detail_group(None);
             return ui::empty_state(
                 "layers",
@@ -258,7 +287,7 @@ impl Proxies {
             )
             .into_any_element();
         }
-        let groups: Vec<_> = self
+        let groups: Vec<String> = self
             .groups()
             .into_iter()
             .filter(|(name, group)| {
@@ -275,31 +304,57 @@ impl Proxies {
         let selected = groups
             .iter()
             .find(|name| **name == self.selected)
-            .or_else(|| groups.first());
-        self.set_detail_group(selected.cloned());
-        self.speed_shown = self.group_speed(cx);
+            .or_else(|| groups.first())
+            .cloned();
+        // Updating the chip's entity on every render would mark it changed on every scroll
+        // frame too, so it only hears about actual group changes.
+        if self.detail_group != selected {
+            let speed_group = selected.clone();
+            self.speed
+                .update(cx, |s, cx| s.set_group(speed_group.as_deref(), cx));
+        }
+        self.set_detail_group(selected.clone());
         if self.detail_focus.contains_focused(window, cx) && !self.detail_focused {
             self.detail_focused = true;
             self.update_detail_order(cx);
         }
-        let list = ui::col()
-            .id("proxy-group-list")
-            .overflow_y_scroll()
-            .flex_none()
-            .gap(px(3.))
-            .px(px(12.))
-            .py(px(6.))
-            .when(narrow, |d| {
-                d.max_h(px(180.)).w_full().border_b_1().border_color(t.line)
-            })
-            .when(!narrow, |d| {
-                d.w(px(LIST_W)).h_full().border_r_1().border_color(t.line)
-            })
-            .children(groups.iter().filter_map(|name| {
-                let proxy = self.proxies.get(name)?;
-                Some(self.group_row(name, proxy, selected == Some(name), cx))
-            }));
-        let body = if let Some(name) = selected
+        // Virtual like the node grid: a scroll frame builds only the rows on screen, not
+        // every group with its member health tally.
+        let names: Rc<[String]> = groups.into();
+        let list_selected = selected.clone();
+        let list = uniform_list(
+            "proxy-group-list",
+            names.len(),
+            cx.processor(move |p: &mut Self, range: Range<usize>, _, cx| {
+                range
+                    .map(|i| {
+                        let name = &names[i];
+                        let row = div().w_full().pb(px(GROUP_GAP));
+                        match p.proxies.get(name) {
+                            Some(proxy) => row.child(p.group_row(
+                                name,
+                                proxy,
+                                list_selected.as_ref() == Some(name),
+                                cx,
+                            )),
+                            None => row,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.group_scroll.list())
+        .flex_none()
+        .px(px(12.))
+        .pt(px(6.))
+        .pb(px(6. - GROUP_GAP))
+        .when(narrow, |d| {
+            d.h(px(180.)).w_full().border_b_1().border_color(t.line)
+        })
+        .when(!narrow, |d| {
+            d.w(px(LIST_W)).h_full().border_r_1().border_color(t.line)
+        });
+        let body = if let Some(name) = selected.as_ref()
             && let Some(group) = self.proxies.get(name)
         {
             self.group_detail(name, group, window, narrow, cx)
@@ -313,29 +368,10 @@ impl Proxies {
             .when(narrow, |d| d.flex_col())
             .flex_1()
             .min_h_0()
+            .child(self.group_scroll.driver())
             .child(list)
             .child(body)
             .into_any_element()
-    }
-
-    fn speed_chip(&self, cx: &gpui::App) -> Option<Div> {
-        let t = tk(cx);
-        let (down, up) = self.speed_shown;
-        (down + up > 0.).then(|| {
-            ui::mono(ui::row())
-                .h(px(22.))
-                .px(px(9.))
-                .gap(px(5.))
-                .rounded_full()
-                .bg(with_alpha(t.muted, 0.10))
-                .text_size(px(11.5))
-                .text_color(t.text)
-                .child(ui::icon("arrow-down", 11., t.down))
-                .child(ui::fmt_speed(down))
-                .child(div().w(px(4.)))
-                .child(ui::icon("arrow-up", 11., t.up))
-                .child(ui::fmt_speed(up))
-        })
     }
 
     fn group_detail(
@@ -431,7 +467,7 @@ impl Proxies {
                                     .text_size(px(12.5))
                                     .text_color(t.muted)
                                     .child(format!("{} 个成员", names.len()))
-                                    .children(self.speed_chip(cx)),
+                                    .child(self.speed.clone()),
                             ),
                     ),
             )
@@ -445,6 +481,9 @@ impl Proxies {
                 &sorting,
                 move |sort, _, cx| {
                     let _ = sort_click.update(cx, |p, cx| {
+                        if p.sort != sort {
+                            p.replay_cards();
+                        }
                         p.sort = sort;
                         prefs::set_ui(cx, super::SORT_KEY, sort);
                         cx.notify();
@@ -510,25 +549,22 @@ impl Proxies {
             );
         let detail_group = name.to_owned();
         let detail_focus = self.detail_focus.clone();
-        let scroll = ui::col()
-            .id(eid(format!("proxy-detail-{name}")))
-            .track_focus(&detail_focus)
-            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-            .on_hover(cx.listener(move |p, hovered, _, cx| {
-                if p.detail_group.as_ref() == Some(&detail_group) && p.detail_hovered != *hovered {
-                    p.detail_hovered = *hovered;
-                    p.update_detail_order(cx);
-                }
-            }))
-            .overflow_y_scroll()
-            .size_full()
+        let head = ui::col()
+            .flex_none()
             .px(px(24.))
             .pt(px(10.))
-            .pb(px(80.))
+            .pb(px(12.))
             .gap(px(12.))
             .child(title)
             .child(meta)
-            .when_some(edit, |d, edit| d.child(self.url_editor(edit, cx)))
+            .when_some(edit, |d, edit| {
+                d.child(motion::enter(
+                    self.url_editor(edit, cx),
+                    eid(format!("proxy-url-edit-{name}")),
+                    motion::POP_MS,
+                    6.,
+                ))
+            })
             .when(!editable, |d| {
                 d.child(
                     ui::row()
@@ -545,18 +581,65 @@ impl Proxies {
             })
             .when(shown.is_empty(), |d| {
                 d.child(ui::empty_state("search", "没有匹配的节点", None, cx))
-            })
-            .child(div().h(px(2.)))
-            .children(self.node_rows(
-                &shown,
-                name,
-                group.now.as_deref(),
-                editable,
-                &url,
-                columns,
-                true,
-                cx,
-            ));
+            });
+        let nodes: Rc<[String]> = shown.iter().map(|n| (*n).to_owned()).collect();
+        let rows = nodes.len().div_ceil(columns);
+        let grid_group = name.to_owned();
+        let now = group.now.clone();
+        let stagger = (self.detail_since.elapsed() < ENTRANCE_WINDOW).then_some(self.detail_gen);
+        // Only the visible rows are built, so large groups stay cheap to repaint while
+        // test results stream in and springs animate.
+        let grid = uniform_list(
+            eid(format!("proxy-nodes-{name}")),
+            rows,
+            cx.processor(move |p: &mut Self, range: Range<usize>, _, cx| {
+                range
+                    .map(|r| {
+                        let end = ((r + 1) * columns).min(nodes.len());
+                        let row: Vec<&str> =
+                            nodes[r * columns..end].iter().map(String::as_str).collect();
+                        p.node_row(
+                            &row,
+                            r * columns,
+                            &grid_group,
+                            now.as_deref(),
+                            editable,
+                            &url,
+                            columns,
+                            stagger,
+                            cx,
+                        )
+                        .w_full()
+                        .pb(px(ROW_GAP))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(self.node_scroll.list())
+        .flex_1()
+        .min_h_0()
+        .px(px(24.))
+        .pt(px(4.))
+        .pb(px(80.));
+        let scroll = ui::col()
+            .id(eid(format!("proxy-detail-{name}")))
+            .track_focus(&detail_focus)
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(move |p, hovered, _, cx| {
+                if p.detail_group.as_ref() == Some(&detail_group) && p.detail_hovered != *hovered {
+                    p.detail_hovered = *hovered;
+                    p.update_detail_order(cx);
+                }
+            }))
+            .size_full()
+            .min_h_0()
+            .child(motion::section_enter(
+                head,
+                eid(format!("proxy-detail-head-{name}")),
+                self.detail_dy,
+            ))
+            .child(self.node_scroll.driver())
+            .child(grid);
         div()
             .relative()
             .flex_1()
@@ -587,7 +670,13 @@ impl Proxies {
                                     ui::mono(div())
                                         .text_size(px(12.))
                                         .text_color(t.faint)
-                                        .child("8 秒"),
+                                        .child(format!(
+                                            "{} 秒",
+                                            undo.until
+                                                .saturating_duration_since(Instant::now())
+                                                .as_secs_f32()
+                                                .ceil()
+                                        )),
                                 )
                                 .child(
                                     ui::btn("proxy-undo")
@@ -647,7 +736,8 @@ impl Proxies {
             })
     }
 
-    /// Node cards laid out `columns` per row; the first cards enter with a short stagger.
+    /// Node cards laid out `columns` per row; with an entrance generation (`stagger`) the
+    /// first cards fade in with a short stagger.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn node_rows(
         &self,
@@ -657,36 +747,66 @@ impl Proxies {
         editable: bool,
         url: &str,
         columns: usize,
-        stagger: bool,
+        stagger: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         nodes
             .chunks(columns)
             .enumerate()
             .map(|(r, row)| {
-                ui::row()
-                    .items_stretch()
-                    .gap(px(10.))
-                    .children(row.iter().enumerate().map(|(i, node)| {
-                        let index = r * columns + i;
-                        let cell = div().flex_1().min_w_0().flex().child(self.node_card(
-                            node,
-                            group,
-                            now == Some(*node),
-                            editable,
-                            url,
-                            cx,
-                        ));
-                        if stagger && index < parts::STAGGER_LIMIT {
-                            parts::stagger(cell, eid(format!("proxy-in-{group}-{node}")), index)
-                                .into_any_element()
-                        } else {
-                            cell.into_any_element()
-                        }
-                    }))
-                    .children((row.len()..columns).map(|_| div().flex_1()))
+                self.node_row(
+                    row,
+                    r * columns,
+                    group,
+                    now,
+                    editable,
+                    url,
+                    columns,
+                    stagger,
+                    cx,
+                )
             })
             .collect()
+    }
+
+    /// One row of node cards; `first` is the index of its first card in the whole list.
+    #[allow(clippy::too_many_arguments)]
+    fn node_row(
+        &self,
+        row: &[&str],
+        first: usize,
+        group: &str,
+        now: Option<&str>,
+        editable: bool,
+        url: &str,
+        columns: usize,
+        stagger: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        ui::row()
+            .items_stretch()
+            .gap(px(10.))
+            .children(row.iter().enumerate().map(|(i, node)| {
+                let index = first + i;
+                let cell = div().flex_1().min_w_0().flex().child(self.node_card(
+                    node,
+                    group,
+                    now == Some(*node),
+                    editable,
+                    url,
+                    cx,
+                ));
+                match stagger {
+                    Some(generation) if index < parts::STAGGER_LIMIT => parts::stagger(
+                        cell,
+                        eid(format!("proxy-in-{generation}-{group}-{node}")),
+                        index,
+                    )
+                    .into_any_element(),
+                    _ => cell.into_any_element(),
+                }
+            }))
+            .children((row.len()..columns).map(|_| div().flex_1()))
     }
 
     fn node_card(
@@ -717,6 +837,8 @@ impl Proxies {
         let title = node.to_string();
         let pick = title.clone();
         let spring_id = eid(format!("proxy-node-sel-{group}-{node}"));
+        let check_id = eid(format!("proxy-node-check-{group}-{node}"));
+        let ink = t.accent_ink;
         let group = group.to_string();
         let click = editable && !selected && !self.switching;
         let base = ui::surface_color(t.panel, cx);
@@ -742,7 +864,6 @@ impl Proxies {
             })
             .child(
                 ui::row()
-                    .gap(px(6.))
                     .child(
                         div()
                             .flex_1()
@@ -752,19 +873,26 @@ impl Proxies {
                             .text_size(px(13.5))
                             .child(title),
                     )
-                    .when(selected, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(px(18.))
-                                .rounded_full()
-                                .bg(t.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(ui::icon("check", 11., t.accent_ink)),
-                        )
-                    }),
+                    .child(motion::toggle(
+                        div()
+                            .flex_none()
+                            .h(px(18.))
+                            .overflow_hidden()
+                            .rounded_full()
+                            .bg(t.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center(),
+                        check_id,
+                        selected,
+                        move |d, ph| {
+                            let k = ph.0.clamp(0., 1.);
+                            d.w(px(18. * k))
+                                .ml(px(6. * k))
+                                .opacity(k)
+                                .when(k > 0.01, |d| d.child(ui::icon("check", 11., ink)))
+                        },
+                    )),
             )
             .child(
                 ui::row()
@@ -964,6 +1092,16 @@ impl Render for Proxies {
                 Tab::Providers => self.providers_view(window, cx),
             }
         };
+        // Groups sit left of providers in the header, so providers rise from below.
+        let (tab_key, tab_dy) = match self.tab {
+            Tab::Groups => ("groups", -12.),
+            Tab::Providers => ("providers", 12.),
+        };
+        let body = motion::section_enter(
+            div().flex().flex_col().flex_1().min_h_0().child(body),
+            eid(format!("proxy-tab-{tab_key}")),
+            tab_dy,
+        );
         let banner = error.filter(|_| has_data && self.ready);
         ui::col()
             .id("proxy-page")

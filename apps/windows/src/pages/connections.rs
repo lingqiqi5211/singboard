@@ -13,7 +13,7 @@ use futures::{StreamExt, stream};
 use gpui::{
     AnyView, App, AppContext, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
+    StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_kit::component::{
@@ -80,6 +80,15 @@ impl Sort {
     fn supports(self, tab: Tab) -> bool {
         tab == Tab::Active || !matches!(self, Self::DownSpeed | Self::UpSpeed)
     }
+
+    fn label(self) -> &'static str {
+        Self::OPTIONS.iter().find(|(sort, _)| *sort == self).map_or("", |(_, label)| label)
+    }
+
+    /// Preference key holding the sort picked for `tab`.
+    fn key(tab: Tab) -> &'static str {
+        if tab == Tab::Active { "connections.sort.active" } else { "connections.sort.closed" }
+    }
 }
 
 type SortSelect = SelectState<SearchableVec<&'static str>>;
@@ -89,7 +98,7 @@ struct Connections {
     active_sort: Entity<SortSelect>,
     closed_sort: Entity<SortSelect>,
     input: Entity<InputState>,
-    scroll: UniformListScrollHandle,
+    scroll: crate::motion::SmoothScroll,
     list_focus: FocusHandle,
     paused: Option<(Snapshot, i64)>,
     hovered_rows: Option<Rc<Vec<Rc<Row>>>>,
@@ -115,7 +124,7 @@ impl Connections {
         })
         .detach();
         let mut make_sort = |tab| {
-            let key = if tab == Tab::Active { "connections.sort.active" } else { "connections.sort.closed" };
+            let key = Sort::key(tab);
             let items: Vec<_> = Sort::OPTIONS
                 .iter()
                 .filter(|(sort, _)| sort.supports(tab))
@@ -193,7 +202,7 @@ impl Connections {
             active_sort,
             closed_sort,
             input,
-            scroll: UniformListScrollHandle::new(),
+            scroll: crate::motion::SmoothScroll::new(),
             list_focus: cx.focus_handle(),
             paused: None,
             hovered_rows: None,
@@ -209,7 +218,7 @@ impl Connections {
 
     fn reset_order(&mut self) {
         self.hovered_rows = None;
-        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.scroll.list().scroll_to_item_strict(0, ScrollStrategy::Top);
     }
 
     fn pick_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -226,6 +235,26 @@ impl Connections {
             Tab::Active => &self.active_sort,
             Tab::Closed => &self.closed_sort,
         }
+    }
+
+    fn current_sort(&self, cx: &App) -> Sort {
+        self.sort_control()
+            .read(cx)
+            .selected_value()
+            .and_then(|selected| Sort::OPTIONS.iter().find(|(_, label)| label == selected))
+            .map(|(sort, _)| *sort)
+            .unwrap_or_default()
+    }
+
+    /// Column header click: sort by that column, or back to newest first if it already is.
+    fn sort_by_column(&mut self, sort: Sort, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self.current_sort(cx) == sort { Sort::Recent } else { sort };
+        let label = next.label();
+        self.sort_control()
+            .update(cx, |select, cx| select.set_selected_value(&label, window, cx));
+        crate::prefs::set_ui(cx, Sort::key(self.tab), label);
+        self.reset_order();
+        cx.notify();
     }
 
     /// Highlight `row`; `open` also shows it in the detail dialog (click or Enter).
@@ -269,7 +298,12 @@ impl Connections {
     }
 
     /// Detail dialog body for the selected connection, as of the current (or paused) snapshot.
-    fn detail_body(&self, view: &Entity<Self>, cx: &App) -> Option<Div> {
+    fn detail_body(
+        &self,
+        view: &Entity<Self>,
+        scroll: &crate::motion::SmoothScroll,
+        cx: &App,
+    ) -> Option<Div> {
         let row = self.selected.as_ref()?;
         let feed = feed::entity(cx).read(cx);
         let live = service::entity(cx).read(cx).running() && feed.status == SocketState::Open;
@@ -282,6 +316,7 @@ impl Connections {
             open,
             self.closing_request || self.closing.contains(&row.conn.id),
             view,
+            scroll,
             cx,
         ))
     }
@@ -310,13 +345,7 @@ impl Connections {
             Tab::Active => &snapshot.active,
             Tab::Closed => &snapshot.closed,
         };
-        let sort = self
-            .sort_control()
-            .read(cx)
-            .selected_value()
-            .and_then(|selected| Sort::OPTIONS.iter().find(|(_, label)| label == selected))
-            .map(|(sort, _)| *sort)
-            .unwrap_or_default();
+        let sort = self.current_sort(cx);
         let mut rows: Vec<_> = source
             .iter()
             .filter(|row| matches(&row.conn, query))
@@ -524,7 +553,7 @@ impl Connections {
             }
             _ => return,
         };
-        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        self.scroll.list().scroll_to_item(next, ScrollStrategy::Nearest);
         self.select_row(self.shown_rows[next].clone(), false, cx);
     }
 }
@@ -724,7 +753,7 @@ impl Render for Connections {
         .flex_1()
         .min_h_0()
         .w_full()
-        .track_scroll(&self.scroll);
+        .track_scroll(self.scroll.list());
 
         let hover_view = view.clone();
         let body = div()
@@ -739,7 +768,7 @@ impl Render for Connections {
                     .w_full()
                     .min_w(px(1018.))
                     .h_full()
-                    .child(table_header(is_active, cx))
+                    .child(table_header(is_active, self.current_sort(cx), cx))
                     .child(
                         ui::col()
                             .id("connection-table-body")
@@ -755,7 +784,7 @@ impl Render for Connections {
                                     cx.notify();
                                 })
                             })
-                            .when(count > 0, |d| d.child(list))
+                            .when(count > 0, |d| d.child(self.scroll.driver()).child(list))
                             .when(count == 0, |d| {
                                 let (title, note) = if !query.is_empty() {
                                     ("没有匹配的连接", None)
@@ -867,31 +896,37 @@ fn slots(mut row: Div, cells: [Div; 8]) -> Div {
     row
 }
 
-fn table_header(active: bool, cx: &App) -> Div {
+/// Column titles; the sortable ones pick that sort on click (again: back to newest first).
+fn table_header(active: bool, sort: Sort, cx: &Context<Connections>) -> Div {
     let t = ui::tk(cx);
-    let fields = if active {
-        [
-            "主机",
-            "进程",
-            "规则",
-            "出站链",
-            "↓ 速度",
-            "↑ 速度",
-            "下载",
-            "时长",
-        ]
-    } else {
-        [
-            "主机",
-            "进程",
-            "规则",
-            "出站链",
-            "↓ 速度",
-            "↑ 速度",
-            "下载",
-            "持续时长",
-        ]
-    };
+    let fields = [
+        ("主机", Some(Sort::Host)),
+        ("进程", None),
+        ("规则", None),
+        ("出站链", None),
+        ("↓ 速度", active.then_some(Sort::DownSpeed)),
+        ("↑ 速度", active.then_some(Sort::UpSpeed)),
+        ("下载", Some(Sort::DownTotal)),
+        (if active { "时长" } else { "持续时长" }, Some(Sort::Longest)),
+    ];
+    let cells = fields.map(|(name, by)| {
+        let Some(by) = by else {
+            return div().child(name);
+        };
+        let on = by == sort;
+        div().child(
+            div()
+                .id(("connection-sort", by as usize))
+                .w_full()
+                .cursor_pointer()
+                .when(on, |d| d.text_color(t.accent).font_weight(FontWeight::MEDIUM))
+                .hover(move |d| d.text_color(if on { t.accent } else { t.text }))
+                .child(name)
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    page.sort_by_column(by, window, cx)
+                })),
+        )
+    });
     div()
         .h(px(34.))
         .flex_none()
@@ -899,7 +934,7 @@ fn table_header(active: bool, cx: &App) -> Div {
         .border_color(t.line)
         .child(slots(
             columns().h_full().text_size(px(12.)).text_color(t.faint),
-            fields.map(|name| div().child(name)),
+            cells,
         ))
 }
 

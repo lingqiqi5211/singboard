@@ -22,6 +22,9 @@ use crate::{
 
 pub use ops::start_auto_updates;
 
+/// UI pref: whether the profile list beside the editor is expanded.
+const PROFILES_OPEN_KEY: &str = "config-profiles-open";
+
 struct OpenPage(WeakEntity<ConfigPage>);
 impl Global for OpenPage {}
 
@@ -158,6 +161,8 @@ struct ConfigPage {
     confirming: bool,
     discard_on_render: bool,
     profile_menu: Option<String>,
+    profiles_open: bool,
+    profiles_scroll: crate::motion::SmoothScroll,
     _subs: Vec<Subscription>,
 }
 
@@ -216,6 +221,11 @@ impl ConfigPage {
             confirming: false,
             discard_on_render: false,
             profile_menu: None,
+            profiles_scroll: crate::motion::SmoothScroll::new(),
+            profiles_open: crate::prefs::prefs(cx)
+                .read(cx)
+                .ui_get(PROFILES_OPEN_KEY)
+                .unwrap_or(true),
             _subs: subs,
         };
         page.sync_profile(window, cx);

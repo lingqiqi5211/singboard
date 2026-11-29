@@ -23,19 +23,23 @@ use super::{
 /// Modal body that follows the page's selection, live stats and geo lookup.
 pub(super) struct Dialog {
     page: Entity<Connections>,
+    scroll: crate::motion::SmoothScroll,
 }
 
 impl Dialog {
     pub(super) fn new(page: Entity<Connections>, cx: &mut Context<Self>) -> Self {
         cx.observe(&page, |_, _, cx| cx.notify()).detach();
-        Self { page }
+        Self {
+            page,
+            scroll: crate::motion::SmoothScroll::new(),
+        }
     }
 }
 
 impl Render for Dialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.page.clone();
-        page.read(cx).detail_body(&page, cx).unwrap_or_else(div)
+        page.read(cx).detail_body(&page, &self.scroll, cx).unwrap_or_else(div)
     }
 }
 
@@ -119,6 +123,7 @@ pub(super) fn public_ip(c: &Connection) -> Option<IpAddr> {
     public.then_some(ip)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn panel(
     row: &Rc<Row>,
     geo: &Geo,
@@ -126,6 +131,7 @@ pub(super) fn panel(
     live: bool,
     closing: bool,
     view: &Entity<Connections>,
+    scroll: &crate::motion::SmoothScroll,
     cx: &App,
 ) -> Div {
     let t = ui::tk(cx);
@@ -252,12 +258,14 @@ pub(super) fn panel(
                         }),
                 ),
         )
+        .child(scroll.driver())
         .child(
             ui::col()
                 .id("connection-detail")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(scroll.handle())
                 .px(px(20.))
                 .pb(px(18.))
                 .gap(px(16.))

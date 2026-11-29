@@ -92,6 +92,10 @@ struct Rules {
     updating: HashSet<String>,
     /// Rule uuid -> the disabled state requested while the toggle is in flight.
     toggling: HashMap<String, bool>,
+    /// Eased wheel scrolling for the provider list, the main column and a set's entries.
+    providers_scroll: crate::motion::SmoothScroll,
+    main_scroll: crate::motion::SmoothScroll,
+    entries_scroll: crate::motion::SmoothScroll,
 }
 
 pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
@@ -166,6 +170,9 @@ pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
             epoch: 0,
             updating: HashSet::new(),
             toggling: HashMap::new(),
+            providers_scroll: crate::motion::SmoothScroll::new(),
+            main_scroll: crate::motion::SmoothScroll::new(),
+            entries_scroll: crate::motion::SmoothScroll::new(),
         }
     });
     page.update(cx, |p, cx| {

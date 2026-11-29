@@ -4,12 +4,17 @@
 //! `App::reduce_motion` (they render the end state without scheduling frames).
 //! Springs only request frames while they move, so settled UI costs nothing.
 
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationElement, AnimationExt, AnimationPhase, App, Div, ElementId, Hsla,
-    IntoElement, SpringAnimation, SpringAnimationElement, SpringConfig,
-    Stateful, StatefulInteractiveElement, Styled, Window, ease_out_quint, px,
+    Animation, AnimationElement, AnimationExt, AnimationPhase, App, Bounds, DispatchPhase, Div,
+    ElementId, HitboxBehavior, Hsla, IntoElement, ListState, Pixels, ScrollEvent, ScrollHandle,
+    SpringAnimation, SpringAnimationElement, SpringConfig, Stateful, StatefulInteractiveElement,
+    Styled, UniformListScrollHandle, Window, canvas, ease_out_quint, point, px,
 };
 
 /// Page switch entrance.
@@ -20,6 +25,8 @@ pub const SECTION_MS: u64 = 200;
 pub const POP_MS: u64 = 180;
 /// Card entrance used by staggered page intros.
 pub const CARD_MS: u64 = 260;
+/// Collapsing a card's body.
+pub const COLLAPSE_MS: u64 = 220;
 
 /// A slightly under-damped spring (ζ≈0.86): quick, with no visible wobble.
 pub fn spring() -> SpringConfig {
@@ -204,6 +211,220 @@ pub fn hover(
 /// Colour between `off` and `on` for a toggle phase.
 pub fn mix(phase: AnimationPhase, off: Hsla, on: Hsla) -> Hsla {
     phase.interpolate_clamped(off, on)
+}
+
+/// How long one mouse-wheel notch takes to glide.
+const WHEEL_GLIDE: Duration = Duration::from_millis(160);
+
+#[derive(Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+/// What a [`SmoothScroll`] moves: a div / uniform list handle, or a variable-height list.
+#[derive(Clone)]
+enum Target {
+    Handle(ScrollHandle),
+    List(ListState),
+}
+
+impl Target {
+    /// Vertical offset, negative once scrolled down (gpui's convention for both).
+    fn offset(&self) -> f32 {
+        match self {
+            Target::Handle(h) => h.offset().y.as_f32(),
+            Target::List(l) => l.scroll_px_offset_for_scrollbar().y.as_f32(),
+        }
+    }
+
+    fn max(&self) -> f32 {
+        match self {
+            Target::Handle(h) => h.max_offset().y.as_f32(),
+            Target::List(l) => l.max_offset_for_scrollbar().y.as_f32(),
+        }
+    }
+
+    fn set(&self, y: f32) {
+        match self {
+            Target::Handle(h) => h.set_offset(point(h.offset().x, px(y))),
+            Target::List(l) => l.set_offset_from_scrollbar(point(px(0.), px(y))),
+        }
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Target::Handle(h) => h.bounds(),
+            Target::List(l) => l.viewport_bounds(),
+        }
+    }
+}
+
+/// Smooth mouse-wheel scrolling for a vertical scroll area.
+///
+/// gpui moves a whole notch (three lines, ~60 px) in one frame, which reads as a jump.
+/// This eases each notch over [`WHEEL_GLIDE`]; notches that arrive mid-glide extend the
+/// target. Touchpads already send fine pixel deltas and keep the native path.
+///
+/// Track the area with [`Self::handle`] (divs) or [`Self::list`] (uniform lists), or build
+/// it over a [`ListState`], and render [`Self::driver`] as an earlier sibling of the area so
+/// the glide steps before the area lays out each frame.
+#[derive(Clone)]
+pub struct SmoothScroll {
+    list: Option<UniformListScrollHandle>,
+    target: Target,
+    glide: Rc<Cell<Option<Glide>>>,
+    moved: Rc<Cell<bool>>,
+}
+
+impl Default for SmoothScroll {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmoothScroll {
+    pub fn new() -> Self {
+        let list = UniformListScrollHandle::new();
+        let base = list.0.borrow().base_handle.clone();
+        Self::with(Some(list), Target::Handle(base))
+    }
+
+    pub fn for_list_state(list: ListState) -> Self {
+        Self::with(None, Target::List(list))
+    }
+
+    fn with(list: Option<UniformListScrollHandle>, target: Target) -> Self {
+        Self {
+            list,
+            target,
+            glide: Rc::default(),
+            moved: Rc::default(),
+        }
+    }
+
+    /// Handle for `uniform_list(..).track_scroll(..)`.
+    pub fn list(&self) -> &UniformListScrollHandle {
+        self.list
+            .as_ref()
+            .expect("SmoothScroll::new() owns a uniform list handle")
+    }
+
+    /// Handle for `div().overflow_y_scroll().track_scroll(..)`.
+    pub fn handle(&self) -> &ScrollHandle {
+        match &self.target {
+            Target::Handle(h) => h,
+            Target::List(_) => panic!("SmoothScroll over a ListState has no ScrollHandle"),
+        }
+    }
+
+    /// Where the area is heading (the glide's target, or its offset once settled) if a wheel
+    /// notch moved it since the last call. Notches skip the area's own scroll callbacks, so
+    /// views that watch the position check this instead.
+    pub fn take_moved(&self) -> Option<f32> {
+        self.moved
+            .replace(false)
+            .then(|| self.glide.get().map_or_else(|| self.target.offset(), |g| g.to))
+    }
+
+    /// Back to the top with no glide (the area now shows other content).
+    pub fn reset(&self) {
+        self.glide.set(None);
+        self.target.set(0.);
+    }
+
+    /// Invisible element that steps the glide and takes over wheel notches over the area.
+    pub fn driver(&self) -> impl IntoElement {
+        let (target, glide, moved) = (
+            self.target.clone(),
+            self.glide.clone(),
+            self.moved.clone(),
+        );
+        let (wheel_target, wheel_glide, wheel_moved) =
+            (target.clone(), glide.clone(), moved.clone());
+        canvas(
+            move |_, window, _| {
+                if let Some(g) = glide.get() {
+                    let t = g.start.elapsed().as_secs_f32() / WHEEL_GLIDE.as_secs_f32();
+                    let y = (g.from + (g.to - g.from) * ease_out_cubic(t))
+                        .clamp(-target.max(), 0.);
+                    target.set(y);
+                    moved.set(true);
+                    if t >= 1. {
+                        glide.set(None);
+                    } else {
+                        window.request_animation_frame();
+                    }
+                }
+                // Below the area's own hitbox, so it reports whether the area would take the
+                // wheel (not covered by a dialog) without blocking it.
+                window.insert_hitbox(target.bounds(), HitboxBehavior::Normal)
+            },
+            move |_, hitbox, window, _| {
+                let view = window.current_view();
+                window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                        return;
+                    }
+                    if e.delta.precise() || cx.reduce_motion() {
+                        wheel_glide.set(None);
+                        return;
+                    }
+                    if e.modifiers.control || e.modifiers.shift {
+                        return;
+                    }
+                    let dy = e.delta.pixel_delta(window.line_height()).y.as_f32();
+                    let current = wheel_target.offset();
+                    let running = wheel_glide.get();
+                    let from_target = running.map_or(current, |g| g.to);
+                    let to = (from_target + dy).clamp(-wheel_target.max(), 0.);
+                    if running.is_none() && to == current {
+                        // At an end: let an enclosing scroller have it.
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if to != from_target {
+                        wheel_glide.set(Some(Glide {
+                            from: current,
+                            to,
+                            start: Instant::now(),
+                        }));
+                        wheel_moved.set(true);
+                        cx.notify(view);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+}
+
+fn collapsing() -> Animation {
+    Animation::new(Duration::from_millis(COLLAPSE_MS)).with_easing(ease_out_cubic)
+}
+
+/// Collapse: clip `el` from one measured height to another (a card's body folding into its
+/// summary). Pair it with [`fade_out`] on what leaves and [`fade`] on what stays.
+pub fn fold<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    from: f32,
+    to: f32,
+) -> AnimationElement<E> {
+    el.with_animation(id, collapsing(), move |el, t| {
+        let t = t.clamp(0., 1.);
+        el.overflow_hidden().flex_none().h(px(from + (to - from) * t))
+    })
+}
+
+/// Fade-out over a [`fold`].
+pub fn fade_out<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    el.with_animation(id, collapsing(), |el, t| el.opacity(1. - t.clamp(0., 1.)))
 }
 
 #[cfg(test)]

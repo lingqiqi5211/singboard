@@ -3,11 +3,14 @@
 mod measurements;
 mod parts;
 mod providers;
+mod speed;
 mod testing;
 mod view;
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -96,8 +99,22 @@ struct Proxies {
     expanded: HashSet<String>,
     provider_work: HashSet<String>,
     global_mode: bool,
-    /// Last rendered ↓/↑ speed of the detail group, so feed ticks only repaint on change.
-    speed_shown: (f64, f64),
+    /// ↓/↑ chip of the detail group; a separate view so traffic ticks skip the node grid.
+    speed: Entity<speed::GroupSpeed>,
+    /// Bumped when the detail group or sort order changes; replays the card entrance.
+    detail_gen: u64,
+    detail_since: Instant,
+    /// Slide direction for the next detail header entrance (group list order).
+    detail_dy: f32,
+    /// Eased wheel scrolling for the group list and the node grid.
+    group_scroll: crate::motion::SmoothScroll,
+    node_scroll: crate::motion::SmoothScroll,
+    provider_scroll: crate::motion::SmoothScroll,
+    /// Provider name -> collapse generation while its node grid folds away.
+    folding: HashMap<String, u64>,
+    fold_gen: u64,
+    /// Last measured node grid size (width, height) per provider: where a collapse starts.
+    grid_sizes: Rc<RefCell<HashMap<String, (f32, f32)>>>,
 }
 
 struct ProxyPage(Entity<Proxies>);
@@ -164,16 +181,6 @@ pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
             cx.notify();
         })
         .detach();
-        cx.observe(&super::connections::feed::entity(cx), |p, _, cx| {
-            if p.ready
-                && p.tab == Tab::Groups
-                && nav::current(cx) == Page::Proxies
-                && p.group_speed(cx) != p.speed_shown
-            {
-                cx.notify();
-            }
-        })
-        .detach();
         cx.observe(&service::entity(cx), |p, _, cx| {
             if !p.ready {
                 cx.notify();
@@ -224,7 +231,16 @@ pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
                 .eq_ignore_ascii_case("global"),
             expanded,
             provider_work: HashSet::new(),
-            speed_shown: (0., 0.),
+            speed: cx.new(speed::GroupSpeed::new),
+            detail_gen: 0,
+            detail_since: Instant::now(),
+            detail_dy: 10.,
+            group_scroll: crate::motion::SmoothScroll::new(),
+            node_scroll: crate::motion::SmoothScroll::new(),
+            provider_scroll: crate::motion::SmoothScroll::new(),
+            folding: HashMap::new(),
+            fold_gen: 0,
+            grid_sizes: Rc::default(),
         }
     });
     cx.set_global(ProxyPage(page.clone()));
@@ -383,7 +399,11 @@ impl Proxies {
         let epoch = self.epoch;
         let revision = self.switch_revision;
         let fetched_at = appcfg::now_ms();
-        cx.notify();
+        // `loading` is only drawn by empty/error states and the provider buttons.
+        let shows_loading = self.shows_loading();
+        if shows_loading {
+            cx.notify();
+        }
         cx.spawn(async move |this, cx| {
             let (proxies, providers) =
                 futures::join!(clash::proxies(ep.clone()), clash::proxy_providers(ep));
@@ -400,26 +420,38 @@ impl Proxies {
                 }
                 let has_proxies = proxies.is_ok();
                 let has_providers = providers.is_ok();
+                let mut changed = shows_loading || p.shows_loading();
                 match proxies {
                     Ok(proxies) => {
+                        changed |= p.proxies != proxies || p.error.is_some();
                         p.proxies = proxies;
                         p.error = None;
                     }
-                    Err(e) => p.error = Some(e.reason()),
+                    Err(e) => {
+                        let reason = Some(e.reason());
+                        changed |= p.error != reason;
+                        p.error = reason;
+                    }
                 }
                 match providers {
                     Ok(providers) => {
-                        p.providers = providers
+                        let mut providers: Vec<_> = providers
                             .into_values()
                             .filter(|p| {
                                 p.name != "default"
                                     && !p.vehicle_type.eq_ignore_ascii_case("Compatible")
                             })
                             .collect();
-                        p.providers.sort_by_key(|p| p.name.to_lowercase());
+                        providers.sort_by_key(|p| p.name.to_lowercase());
+                        changed |= p.providers != providers || p.provider_error.is_some();
+                        p.providers = providers;
                         p.provider_error = None;
                     }
-                    Err(e) => p.provider_error = Some(e.reason()),
+                    Err(e) => {
+                        let reason = Some(e.reason());
+                        changed |= p.provider_error != reason;
+                        p.provider_error = reason;
+                    }
                 }
                 if p.groups().iter().all(|(name, _)| **name != p.selected) {
                     p.selected = p
@@ -427,55 +459,72 @@ impl Proxies {
                         .first()
                         .map(|(name, _)| (*name).clone())
                         .unwrap_or_default();
+                    changed = true;
                 }
                 if has_proxies {
-                    p.load_measurements(fetched_at, has_providers, cx);
+                    changed |= p.load_measurements(fetched_at, has_providers, cx);
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
+    fn is_group(&self, name: &str, p: &Proxy) -> bool {
+        p.all.is_some() && (self.global_mode || name != "GLOBAL")
+    }
+
+    fn group_count(&self) -> usize {
+        self.proxies
+            .iter()
+            .filter(|(name, p)| self.is_group(name, p))
+            .count()
+    }
+
+    /// Groups in GLOBAL's order (GLOBAL itself last), then by name. Runs on every render
+    /// and scroll frame, so each group's GLOBAL position is found in one pass over the
+    /// order instead of a scan per comparison.
     fn groups(&self) -> Vec<(&String, &Proxy)> {
         let order = self
             .proxies
             .get("GLOBAL")
             .and_then(|p| p.all.as_deref())
             .unwrap_or_default();
-        let mut groups: Vec<_> = self
+        let groups: Vec<_> = self
             .proxies
             .iter()
-            .filter(|(name, p)| p.all.is_some() && (self.global_mode || name.as_str() != "GLOBAL"))
+            .filter(|(name, p)| self.is_group(name, p))
             .collect();
-        groups.sort_by(|(a, _), (b, _)| {
-            let rank = |name: &String| {
-                (
-                    name == "GLOBAL",
-                    order.iter().position(|n| n == name).unwrap_or(usize::MAX),
-                )
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
-        });
-        groups
+        let mut rank: HashMap<&str, usize> = groups
+            .iter()
+            .map(|(name, _)| (name.as_str(), usize::MAX))
+            .collect();
+        for (i, name) in order.iter().enumerate() {
+            if let Some(r) = rank.get_mut(name.as_str())
+                && *r == usize::MAX
+            {
+                *r = i;
+            }
+        }
+        let mut keyed: Vec<_> = groups
+            .into_iter()
+            .map(|(name, p)| {
+                let key = (name == "GLOBAL", rank[name.as_str()], name.to_lowercase());
+                (key, (name, p))
+            })
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.into_iter().map(|(_, g)| g).collect()
     }
 
-    /// Summed ↓/↑ speed of active connections routed through the detail group.
-    fn group_speed(&self, cx: &App) -> (f64, f64) {
-        let Some(group) = self.detail_group.as_deref() else {
-            return (0., 0.);
-        };
-        super::connections::feed::entity(cx)
-            .read(cx)
-            .snapshot
-            .active
-            .iter()
-            .filter(|row| row.conn.chains.iter().any(|c| c == group))
-            .fold((0., 0.), |(d, u), row| {
-                (d + row.down_speed, u + row.up_speed)
-            })
+    /// Whether the current view draws the `loading` flag (spinners, disabled retry buttons).
+    fn shows_loading(&self) -> bool {
+        self.tab == Tab::Providers
+            || self.proxies.is_empty()
+            || self.error.is_some()
+            || self.provider_error.is_some()
     }
 
     fn node(&self, name: &str) -> Option<&Proxy> {
@@ -487,18 +536,25 @@ impl Proxies {
         })
     }
 
+    /// Follow group selections down to a concrete node, stopping at the first repeat.
+    /// Runs for every card and group member on each render, so the visited names live in a
+    /// small fixed array instead of a freshly allocated set; real nesting is a few levels.
     fn resolved<'a>(&'a self, name: &'a str) -> &'a str {
         let mut name = name;
-        let mut seen = HashSet::new();
-        while seen.insert(name) {
-            let Some(next) = self
+        let mut seen = [""; 16];
+        for slot in 0..seen.len() {
+            if seen[..slot].contains(&name) {
+                break;
+            }
+            seen[slot] = name;
+            match self
                 .node(name)
                 .and_then(|p| p.now.as_deref())
                 .filter(|s| !s.is_empty())
-            else {
-                break;
-            };
-            name = next;
+            {
+                Some(next) => name = next,
+                None => break,
+            }
         }
         name
     }
@@ -593,14 +649,30 @@ impl Proxies {
                     p.undo.is_some()
                 })
                 .unwrap_or(false);
-            if recorded {
-                executor.timer(Duration::from_secs(8)).await;
-                let _ = this.update(cx, |p, cx| {
-                    if p.undo.as_ref().is_some_and(|u| u.until == until) {
-                        p.undo = None;
+            // Tick once a second so the toast's countdown moves, then expire it.
+            // Waking just past each whole second left keeps the rounded-up label exact.
+            let mut live = recorded;
+            while live {
+                let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
+                let to_next = match left % 1000 {
+                    0 => 1000,
+                    ms => ms,
+                };
+                executor
+                    .timer(Duration::from_millis(to_next.min(left) + 1))
+                    .await;
+                live = this
+                    .update(cx, |p, cx| {
+                        if p.undo.as_ref().is_none_or(|u| u.until != until) {
+                            return false;
+                        }
+                        if Instant::now() >= until {
+                            p.undo = None;
+                        }
                         cx.notify();
-                    }
-                });
+                        p.undo.is_some()
+                    })
+                    .unwrap_or(false);
             }
         })
         .detach();

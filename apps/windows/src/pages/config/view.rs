@@ -8,12 +8,16 @@ use gpui::{
 use gpui_kit::component::input::{Editor, GutterStyle};
 
 use crate::{
+    motion, prefs,
     state::{
         appcfg::{self, AppConfig, ConfigProfile, ProfileType},
         configops, service, toast,
     },
     ui,
 };
+
+/// Width of the profile list when expanded.
+const PROFILES_W: f32 = 268.;
 
 use super::{
     ConfigPage, Validation,
@@ -79,7 +83,31 @@ impl Render for ConfigPage {
 }
 
 impl ConfigPage {
-    fn sidebar(&self, cfg: &AppConfig, locked: bool, cx: &mut Context<Self>) -> Div {
+    fn toggle_profiles(&mut self, cx: &mut Context<Self>) {
+        self.profiles_open = !self.profiles_open;
+        if !self.profiles_open {
+            self.profile_menu = None;
+        }
+        prefs::set_ui(cx, super::PROFILES_OPEN_KEY, self.profiles_open);
+        cx.notify();
+    }
+
+    /// The profile list slides closed to give the editor the full width.
+    fn sidebar(&self, cfg: &AppConfig, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let list = self.profile_list(cfg, locked, cx);
+        let target = if self.profiles_open { PROFILES_W } else { 0. };
+        motion::slide(
+            div().flex().flex_none().h_full().overflow_hidden().child(list),
+            "config-profiles-width",
+            target,
+            |d, w| {
+                let w = w.clamp(0., PROFILES_W);
+                d.w(px(w)).opacity((w / PROFILES_W).clamp(0., 1.))
+            },
+        )
+    }
+
+    fn profile_list(&self, cfg: &AppConfig, locked: bool, cx: &mut Context<Self>) -> Div {
         let t = ui::tk(cx);
         let mut groups = Vec::new();
         for (kind, label) in [(ProfileType::Remote, "订阅"), (ProfileType::Local, "本地")] {
@@ -105,7 +133,7 @@ impl ConfigPage {
             );
         }
         ui::col()
-            .w(px(268.))
+            .w(px(PROFILES_W))
             .flex_none()
             .min_h_0()
             .border_r_1()
@@ -148,12 +176,14 @@ impl ConfigPage {
                             })),
                     ),
             )
+            .child(self.profiles_scroll.driver())
             .child(
                 ui::col()
                     .id("config-profiles")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(self.profiles_scroll.handle())
                     .px(px(8.))
                     .pb(px(12.))
                     .gap(px(2.))
@@ -262,8 +292,10 @@ impl ConfigPage {
                 .filter(|p| p.kind == ProfileType::Local)
                 .map(|p| p.source.clone())
         });
+        // A fixed basis keeps the tools on the title row until the title truly lacks room.
         let details = ui::col()
             .flex_1()
+            .flex_basis(px(220.))
             .min_w(px(220.))
             .gap(px(3.))
             .child(
@@ -383,6 +415,21 @@ impl ConfigPage {
                     .pt(px(16.))
                     .pb(px(10.))
                     .px(px(20.))
+                    .child(
+                        ui::btn("toggle-config-profiles")
+                            .ghost()
+                            .icon(if self.profiles_open {
+                                "panel-left-close"
+                            } else {
+                                "panel-left-open"
+                            })
+                            .tooltip(if self.profiles_open {
+                                "收起配置列表"
+                            } else {
+                                "展开配置列表"
+                            })
+                            .on_click(cx.listener(|page, _, _, cx| page.toggle_profiles(cx))),
+                    )
                     .child(details)
                     .child(tools),
             )

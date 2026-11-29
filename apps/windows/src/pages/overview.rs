@@ -99,6 +99,8 @@ struct Overview {
     /// Staggered entrance on first show; cleared once it has played.
     intro: bool,
     intro_task: Option<Task<()>>,
+    /// Eased wheel scrolling for the page.
+    scroll: motion::SmoothScroll,
 }
 
 /// Stagger step between intro items and the time after which the wrappers are dropped.
@@ -168,6 +170,7 @@ impl Overview {
             version,
             intro: true,
             intro_task: None,
+            scroll: motion::SmoothScroll::new(),
         };
         page.start_proxy_refresh(cx);
         page.start_probes(cx);
@@ -683,11 +686,12 @@ impl Render for Overview {
         let exit = self.exit_panel(running, &mode, window, cx);
         let destinations = destinations(current.connections.as_ref(), self.group, &view, cx);
         let sites = self.sites_panel(running, &view, cx);
-        ui::col()
+        let scroller = ui::col()
             .id("overview-scroll")
             .size_full()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(self.scroll.handle())
             .child(
                 ui::col()
                     .w_full()
@@ -701,7 +705,12 @@ impl Render for Overview {
                     .child(summary)
                     .child(reveal(pair(plot, exit), intro, "ov-intro-pair1", 5))
                     .child(reveal(pair(destinations, sites), intro, "ov-intro-pair2", 7)),
-            )
+            );
+        ui::col()
+            .size_full()
+            .min_h_0()
+            .child(self.scroll.driver())
+            .child(scroller)
     }
 }
 

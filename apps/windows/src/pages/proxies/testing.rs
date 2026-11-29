@@ -130,10 +130,10 @@ impl Proxies {
         fetched_at: i64,
         providers_loaded: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let ep = Endpoint::current(cx);
         if self.endpoint != endpoint_key(cx, &ep) {
-            return;
+            return false;
         }
         let now = appcfg::now_ms();
         let mut changed = self
@@ -192,6 +192,7 @@ impl Proxies {
             self.measurements.save();
         }
         self.pump_tests(cx);
+        changed
     }
 
     fn restore_queue(&mut self, cx: &Context<Self>) -> bool {
@@ -393,11 +394,21 @@ impl Proxies {
             return;
         }
         let previous = std::mem::replace(&mut self.detail_group, group);
+        self.node_scroll.reset();
+        if self.detail_group.is_some() {
+            self.replay_cards();
+        }
         self.detail_hovered = false;
         self.detail_focused = false;
         if let Some(previous) = previous {
             self.release_order(&previous);
         }
+    }
+
+    /// Restart the staggered card entrance (new group, new sort order, page revisit).
+    pub(super) fn replay_cards(&mut self) {
+        self.detail_gen = self.detail_gen.wrapping_add(1);
+        self.detail_since = std::time::Instant::now();
     }
 
     pub(super) fn update_detail_order(&mut self, cx: &mut Context<Self>) {

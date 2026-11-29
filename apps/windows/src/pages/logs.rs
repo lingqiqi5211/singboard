@@ -30,9 +30,9 @@ use self::store::{Connection, HISTORY_LIMIT, Level, Line, Logs};
 
 const LEVELS: [(Level, &str); 5] = [
     (Level::Trace, "全部"),
-    (Level::Debug, "调试+"),
-    (Level::Info, "信息+"),
-    (Level::Warn, "警告+"),
+    (Level::Debug, "调试"),
+    (Level::Info, "信息"),
+    (Level::Warn, "警告"),
     (Level::Error, "错误"),
 ];
 
@@ -55,10 +55,14 @@ struct LogsPage {
     threshold: Level,
     total: usize,
     matching: usize,
+    /// Lines at or above each of `LEVELS`, shown on the level switch.
+    counts: [usize; LEVELS.len()],
     filtered: Rc<Vec<Rc<Line>>>,
     list: ListState,
     list_focus: FocusHandle,
     auto_scroll: bool,
+    /// Eased wheel scrolling for the list.
+    smooth: crate::motion::SmoothScroll,
     active: Option<u64>,
     collapsed: HashSet<u64>,
 }
@@ -160,7 +164,9 @@ impl LogsPage {
                 });
             });
         });
+        let smooth = crate::motion::SmoothScroll::for_list_state(list.clone());
         Self {
+            smooth,
             store,
             search,
             query: String::new(),
@@ -169,6 +175,7 @@ impl LogsPage {
             threshold: Level::Info,
             total: 0,
             matching: 0,
+            counts: [0; LEVELS.len()],
             filtered: Rc::new(Vec::new()),
             list,
             list_focus,
@@ -196,6 +203,7 @@ impl LogsPage {
         self.threshold = level;
         self.filtered_query = Rc::from(self.query.as_str());
         let mut filtered = Vec::new();
+        self.counts = [0; LEVELS.len()];
         self.total = 0;
         self.matching = 0;
         for line in store.display_history() {
@@ -206,6 +214,11 @@ impl LogsPage {
                 continue;
             }
             self.total += 1;
+            for (count, (threshold, _)) in self.counts.iter_mut().zip(LEVELS) {
+                if line.level.is_none_or(|level| level >= threshold) {
+                    *count += 1;
+                }
+            }
             if line.level.is_none_or(|entry_level| entry_level >= level)
                 && (self.query.is_empty() || line.message.to_lowercase().contains(&self.query))
             {
@@ -217,6 +230,10 @@ impl LogsPage {
             filtered.clear();
         }
 
+        // Wheel glides skip the list's scroll handler, so follow them here.
+        if let Some(y) = self.smooth.take_moved() {
+            self.auto_scroll = self.list.max_offset_for_scrollbar().y.as_f32() + y < 50.;
+        }
         let following = self.auto_scroll && !self.list_focus.is_focused(window);
         if filter_changed {
             let previous = self.list.logical_scroll_top();
@@ -402,7 +419,13 @@ impl LogsPage {
                 let page = cx.weak_entity();
                 ui::segmented(
                     "log-level",
-                    LEVELS.iter().map(|(level, label)| (*level, SharedString::from(*label))).collect(),
+                    LEVELS
+                        .iter()
+                        .zip(self.counts)
+                        .map(|((level, label), count)| {
+                            (*level, SharedString::from(format!("{label} {}", format_count(count))))
+                        })
+                        .collect(),
                     &selected,
                     move |level, _, cx| {
                         let _ = page.update(cx, |page, cx| {
@@ -715,6 +738,7 @@ impl Render for LogsPage {
             .overflow_hidden()
             .child(self.toolbar(cx))
             .children(self.status(cx))
+            .child(self.smooth.driver())
             .child(
                 ui::mono(div())
                     .id("logs-list")

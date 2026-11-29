@@ -1,8 +1,10 @@
 //! 代理集 tab: provider cards with subscription info, latency dots and per-provider actions.
 
+use std::time::Duration;
+
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, Transformation, Window, div,
+    ParentElement, StatefulInteractiveElement, Styled, Transformation, Window, canvas, div,
     prelude::FluentBuilder, px, radians, svg,
 };
 
@@ -69,9 +71,10 @@ impl Proxies {
             });
         let width = window.viewport_size().width - px(crate::shell::SIDEBAR_W + 56. + 40.);
         let columns = (((width + px(8.)) / px(198.)) as usize).max(1);
-        ui::col()
+        let scroller = ui::col()
             .id("proxy-providers")
             .overflow_y_scroll()
+            .track_scroll(self.provider_scroll.handle())
             .flex_1()
             .min_h_0()
             .px(px(28.))
@@ -133,8 +136,34 @@ impl Proxies {
                     ElementId::Name(format!("proxy-provider-in-{}", provider.name).into()),
                     ix,
                 )
-            }))
+            }));
+        ui::col()
+            .flex_1()
+            .min_h_0()
+            .child(self.provider_scroll.driver())
+            .child(scroller)
             .into_any_element()
+    }
+
+    /// Plays the collapse of `name`'s node grid, then drops back to the plain dots.
+    fn fold(&mut self, name: String, cx: &mut Context<Self>) {
+        self.fold_gen += 1;
+        let generation = self.fold_gen;
+        self.folding.insert(name.clone(), generation);
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor
+                .timer(Duration::from_millis(motion::COLLAPSE_MS + 40))
+                .await;
+            this.update(cx, |p, cx| {
+                if p.folding.get(&name) == Some(&generation) {
+                    p.folding.remove(&name);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn provider_card(&self, p: &ProxyProvider, columns: usize, cx: &mut Context<Self>) -> Div {
@@ -189,8 +218,11 @@ impl Proxies {
             .gap(px(8.))
             .cursor_pointer()
             .on_click(cx.listener(move |p, _, _, cx| {
-                if !p.expanded.remove(&toggle) {
+                if p.expanded.remove(&toggle) {
+                    p.fold(toggle.clone(), cx);
+                } else {
                     p.expanded.insert(toggle.clone());
+                    p.folding.remove(&toggle);
                 }
                 let mut names: Vec<_> = p.expanded.iter().cloned().collect();
                 names.sort();
@@ -335,6 +367,75 @@ impl Proxies {
             .filter(|n| contains(n, &self.query) || contains(&p.name, &self.query))
             .collect();
 
+        // Expanded: the node grid, measured so a collapse knows where it starts. Collapsing: the
+        // grid clips down to the dots' height and fades while the dots fade in over it.
+        let grid = |cx: &mut Context<Self>| {
+            let sizes = self.grid_sizes.clone();
+            let measured = p.name.clone();
+            ui::col()
+                .relative()
+                .gap(px(8.))
+                .children(self.node_rows(&nodes, &p.name, None, false, &url, columns, Some(0), cx))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            let size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+                            sizes.borrow_mut().insert(measured, size);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+        };
+        let folding = if expanded {
+            None
+        } else {
+            self.folding
+                .get(&p.name)
+                .and_then(|g| Some((*g, *self.grid_sizes.borrow().get(&p.name)?)))
+        };
+        let body = if expanded {
+            Some(
+                motion::enter(
+                    grid(cx),
+                    ElementId::Name(format!("proxy-provider-grid-{}", p.name).into()),
+                    motion::PAGE_MS,
+                    4.,
+                )
+                .into_any_element(),
+            )
+        } else if let Some((generation, (width, height))) = folding {
+            let id = |part: &str| {
+                ElementId::Name(format!("proxy-provider-{part}-{}-{generation}", p.name).into())
+            };
+            let has_dots = !p.proxies.is_empty();
+            let to = if has_dots { dots_height(p.proxies.len(), width) } else { 0. };
+            Some(
+                motion::fold(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(motion::fade_out(grid(cx), id("fold-grid")))
+                        .when(has_dots, |d| {
+                            d.child(motion::fade(
+                                dots.absolute().top_0().left_0().w_full(),
+                                id("fold-dots"),
+                                motion::COLLAPSE_MS,
+                            ))
+                        }),
+                    id("fold"),
+                    height,
+                    to,
+                )
+                .into_any_element(),
+            )
+        } else {
+            (!p.proxies.is_empty()).then(|| dots.into_any_element())
+        };
+
         ui::panel(cx)
             .px(px(18.))
             .py(px(16.))
@@ -356,18 +457,15 @@ impl Proxies {
                     )
                     .child(actions),
             )
-            .when(!expanded && !p.proxies.is_empty(), |d| d.child(dots))
-            .when(expanded, |d| {
-                d.child(motion::enter(
-                    ui::col().gap(px(8.)).children(
-                        self.node_rows(&nodes, &p.name, None, false, &url, columns, true, cx),
-                    ),
-                    ElementId::Name(format!("proxy-provider-grid-{}", p.name).into()),
-                    motion::PAGE_MS,
-                    4.,
-                ))
-            })
+            .children(body)
     }
+}
+
+/// Height of the collapsed latency dots (12 px, 5 px gaps, wrapping) at `width`.
+fn dots_height(count: usize, width: f32) -> f32 {
+    let per_row = (((width + 5.) / 17.).floor() as usize).max(1);
+    let rows = count.div_ceil(per_row) as f32;
+    rows * 12. + (rows - 1.) * 5.
 }
 
 #[cfg(test)]

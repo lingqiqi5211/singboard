@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, AppContext, Context, Entity, FontWeight, Global, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -60,7 +60,7 @@ pub struct Palette {
     query: String,
     selected: usize,
     providers: Vec<Provider>,
-    scroll: ScrollHandle,
+    scroll: crate::motion::SmoothScroll,
     _sub: Option<Subscription>,
 }
 
@@ -74,7 +74,7 @@ pub fn init(cx: &mut App) {
         query: String::new(),
         selected: 0,
         providers: vec![],
-        scroll: ScrollHandle::new(),
+        scroll: crate::motion::SmoothScroll::new(),
         _sub: None,
     });
     cx.set_global(PaletteStore(e));
@@ -104,7 +104,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
                     if let InputEvent::Change = ev {
                         p.query = i.read(cx).value().to_string();
                         p.selected = 0;
-                        p.scroll.scroll_to_item(0);
+                        p.scroll.handle().scroll_to_item(0);
                         cx.notify();
                     }
                 }));
@@ -114,7 +114,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         };
         input.update(cx, |s, cx| s.set_value("", window, cx));
         p.query.clear();
-        p.scroll.scroll_to_item(0);
+        p.scroll.handle().scroll_to_item(0);
         p.selected = 0;
         p.open = true;
         input.update(cx, |s, cx| s.focus(window, cx));
@@ -236,7 +236,7 @@ impl Palette {
         }
         if self.open && n > 0 {
             let headers = 1 + items[..=self.selected].windows(2).filter(|w| w[0].group != w[1].group).count();
-            self.scroll.scroll_to_item(self.selected + headers);
+            self.scroll.handle().scroll_to_item(self.selected + headers);
         }
         cx.stop_propagation();
         cx.notify();
@@ -335,13 +335,14 @@ impl Render for Palette {
                             .child(div().flex_1().child(Input::new(&input).appearance(false)))
                             .child(ui::kbd("Esc", cx)),
                     )
+                    .child(self.scroll.driver())
                     .child(
                         div()
                             .id("palette-list")
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
+                            .track_scroll(self.scroll.handle())
                             .py(px(6.))
                             .when(empty, |d| {
                                 d.child(

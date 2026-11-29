@@ -11,8 +11,8 @@ use std::{future::Future, path::PathBuf};
 
 use gpui::{
     AnyView, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, point, prelude::FluentBuilder, px,
+    ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
     IndexPath,
@@ -170,7 +170,8 @@ struct Settings {
     section: Section,
     /// Offset the section content slides in from: positive when moving down the list.
     enter_dy: f32,
-    scroll: ScrollHandle,
+    scroll: crate::motion::SmoothScroll,
+    categories_scroll: crate::motion::SmoothScroll,
     service: service::ServiceSettings,
     endpoints: endpoints::Endpoints,
     diagnostics: diagnostics::Diagnostics,
@@ -229,7 +230,8 @@ impl Settings {
         let mut settings = Self {
             section,
             enter_dy: 0.,
-            scroll: ScrollHandle::new(),
+            scroll: crate::motion::SmoothScroll::new(),
+            categories_scroll: crate::motion::SmoothScroll::new(),
             service: service::ServiceSettings::new(&cfg, window, cx),
             endpoints: endpoints::Endpoints::default(),
             diagnostics: diagnostics::Diagnostics::new(&cfg, window, cx),
@@ -248,7 +250,7 @@ impl Settings {
             let index = |s: Section| Section::ALL.iter().position(|x| *x == s).unwrap_or(0);
             self.enter_dy = crate::motion::list_dir(index(self.section), index(section), 12.);
             self.section = section;
-            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.scroll.reset();
             cx.notify();
         }
     }
@@ -272,10 +274,12 @@ impl Render for Settings {
         ui::row()
             .size_full()
             .overflow_hidden()
+            .child(self.categories_scroll.driver())
             .child(
                 ui::col()
                     .id("settings-categories")
                     .overflow_y_scroll()
+                    .track_scroll(self.categories_scroll.handle())
                     .w(px(200.))
                     .flex_none()
                     .h_full()
@@ -327,6 +331,7 @@ impl Render for Settings {
                             })),
                     ),
             )
+            .child(self.scroll.driver())
             .child(
                 div()
                     .id("settings-content")
@@ -334,7 +339,7 @@ impl Render for Settings {
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .track_scroll(self.scroll.handle())
                     .child(crate::motion::section_enter(
                         ui::col()
                             .w_full()
