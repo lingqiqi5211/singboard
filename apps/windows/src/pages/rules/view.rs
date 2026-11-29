@@ -5,7 +5,7 @@ use gpui::{
 };
 use gpui_kit::component::input::Input;
 
-use super::{Rules, probe};
+use super::{Rules, Tab, probe};
 use crate::{
     state::clash::{Rule, RuleProvider},
     ui::{self, tk},
@@ -365,12 +365,11 @@ impl Rules {
             .cursor_pointer()
             .hover(move |s| s.bg(t.hover))
             .child(ui::tag(name.clone(), t.accent, cx))
-            .on_click(cx.listener(move |p, _, w, cx| p.select(&name, false, w, cx)))
+            .on_click(cx.listener(move |p, _, w, cx| p.select(&name, w, cx)))
             .into_any_element()
     }
 
-    fn provider_view(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = tk(cx);
+    fn update_all_btn(&self, cx: &mut Context<Self>) -> AnyElement {
         let tags: Vec<_> = self
             .providers
             .iter()
@@ -378,90 +377,68 @@ impl Rules {
             .map(|p| p.name.clone())
             .collect();
         let busy = self.loading || !self.updating.is_empty();
-        ui::col()
-            .id("rules-providers")
-            .flex_none()
-            .gap(px(12.))
-            .px(px(18.))
-            .pt(px(18.))
-            .pb(px(24.))
-            .bg(ui::surface_color(t.panel, cx))
-            .when(stacked, |d| d.w_full().border_t_1().border_color(t.line))
-            .when(!stacked, |d| {
-                d.w(px(300.))
-                    .h_full()
-                    .border_l_1()
-                    .border_color(t.line)
-                    .overflow_y_scroll()
-            })
-            .child(
-                ui::row()
-                    .gap(px(8.))
-                    .child(
-                        ui::row()
-                            .flex_1()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(15.))
-                                    .child("规则集"),
-                            )
-                            .child(
-                                ui::mono(div())
-                                    .text_size(px(12.))
-                                    .text_color(t.faint)
-                                    .child(self.providers.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        ui::btn("rules-update-all")
-                            .small()
-                            .label(if self.updating.is_empty() {
-                                "全部更新"
-                            } else {
-                                "更新中…"
-                            })
-                            .disabled(busy || tags.is_empty())
-                            .on_click(
-                                cx.listener(move |p, _, _, cx| {
-                                    p.update_providers(tags.clone(), cx)
-                                }),
-                            ),
-                    ),
-            )
+        ui::btn("rules-update-all")
+            .label(if self.updating.is_empty() { "全部更新" } else { "更新中…" })
+            .disabled(busy || tags.is_empty())
+            .on_click(cx.listener(move |p, _, _, cx| p.update_providers(tags.clone(), cx)))
+            .into_any_element()
+    }
+
+    /// Rule-set tab: the list on the left, the selected set's contents filling the rest.
+    /// Below `narrow` the two stack and the page scrolls.
+    fn sets_view(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tk(cx);
+        let list = ui::col()
+            .gap(px(2.))
+            .p(px(6.))
             .when_some(self.provider_error.clone(), |d, error| {
-                d.child(div().text_size(px(12.)).text_color(t.err).child(error))
+                d.child(div().p(px(8.)).text_size(px(12.)).text_color(t.err).child(error))
             })
-            .when(
-                self.providers.is_empty() && self.provider_error.is_none(),
-                |d| {
-                    d.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(t.muted)
-                            .child(if self.loading {
-                                "正在加载规则集…"
-                            } else {
-                                "没有规则集"
-                            }),
-                    )
-                },
-            )
+            .when(self.providers.is_empty() && self.provider_error.is_none(), |d| {
+                d.child(
+                    div()
+                        .p(px(8.))
+                        .text_size(px(13.))
+                        .text_color(t.muted)
+                        .child(if self.loading { "正在加载规则集…" } else { "没有规则集" }),
+                )
+            })
+            .children(self.providers.iter().map(|provider| self.provider_row(provider, cx)));
+        let selected = self
+            .detail
+            .selected
+            .as_ref()
+            .and_then(|s| self.providers.iter().find(|p| &p.name == s));
+        let detail = match selected {
+            Some(provider) => self.detail_view(provider, !narrow, cx).into_any_element(),
+            None if self.providers.is_empty() => div().into_any_element(),
+            None => ui::panel(cx)
+                .when(!narrow, |d| d.h_full())
+                .child(ui::empty_state("list", "选择一个规则集查看内容", None, cx))
+                .into_any_element(),
+        };
+        if narrow {
+            return ui::col()
+                .gap(px(14.))
+                .child(ui::panel(cx).child(list))
+                .child(detail)
+                .into_any_element();
+        }
+        ui::row()
+            .items_start()
+            .flex_1()
+            .min_h_0()
+            .gap(px(14.))
             .child(
-                ui::col().gap(px(2.)).children(
-                    self.providers
-                        .iter()
-                        .map(|provider| self.provider_row(provider, cx)),
-                ),
+                ui::panel(cx)
+                    .id("rules-providers")
+                    .flex_none()
+                    .w(px(320.))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(list),
             )
-            .when_some(
-                self.detail
-                    .selected
-                    .as_ref()
-                    .and_then(|s| self.providers.iter().find(|p| &p.name == s)),
-                |d, provider| d.child(self.detail_view(provider, cx)),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(detail))
             .into_any_element()
     }
 
@@ -491,9 +468,9 @@ impl Rules {
             .py(px(8.))
             .rounded(px(10.))
             .cursor_pointer()
-            .when(selected, |d| d.bg(t.hover))
-            .hover(move |s| s.bg(t.hover))
-            .on_click(cx.listener(move |p, _, w, cx| p.select(&name, true, w, cx)))
+            .when(selected, |d| d.bg(t.accent_weak))
+            .when(!selected, |d| d.hover(move |s| s.bg(t.hover)))
+            .on_click(cx.listener(move |p, _, w, cx| p.select(&name, w, cx)))
             .child(
                 ui::row()
                     .gap(px(8.))
@@ -522,7 +499,8 @@ impl Rules {
             .into_any_element()
     }
 
-    fn detail_view(&self, provider: &RuleProvider, cx: &mut Context<Self>) -> Div {
+    /// `fill`: the card takes the full height and the entry list grows into it.
+    fn detail_view(&self, provider: &RuleProvider, fill: bool, cx: &mut Context<Self>) -> Div {
         let t = tk(cx);
         let tag = provider.name.clone();
         let update = tag.clone();
@@ -557,13 +535,12 @@ impl Rules {
         let count = entries.len();
         let total = self.detail.entries.len();
         let own_result = self.detail.result.as_ref();
-        ui::col()
-            .p(px(14.))
+        ui::panel(cx)
+            .flex()
+            .flex_col()
+            .when(fill, |d| d.h_full())
+            .p(px(16.))
             .gap(px(10.))
-            .rounded(px(14.))
-            .bg(ui::surface_color(t.bg, cx))
-            .border_1()
-            .border_color(t.line)
             .child(
                 ui::row()
                     .gap(px(8.))
@@ -572,13 +549,13 @@ impl Rules {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(tag),
                     )
                     .when(!inline(provider), |d| {
                         d.child(
                             ui::btn("rule-update-one")
-                                .small()
                                 .label("更新")
                                 .disabled(self.loading || self.updating.contains(&update))
                                 .on_click(cx.listener(move |p, _, _, cx| {
@@ -631,7 +608,8 @@ impl Rules {
                             })
                             .collect()
                     })
-                    .h(px(20. * count.min(5) as f32))
+                    .when(fill, |d| d.flex_1().min_h(px(60.)))
+                    .when(!fill, |d| d.h(px(20. * count.min(8) as f32)))
                     .w_full(),
                 )
             })
@@ -654,8 +632,8 @@ impl Render for Rules {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tk(cx);
         let width = window.viewport_size().width;
-        let stacked = width < px(1090.);
         let narrow = width < px(850.);
+        let sets = self.ready && self.tab == Tab::Sets;
         let target = probe::is_target(&self.query);
         let mut unresolved = false;
         let mut hit = None;
@@ -705,7 +683,9 @@ impl Render for Rules {
                 .px(px(28.))
                 .pt(px(18.))
                 .pb(px(24.))
-                .when(!stacked, |d| d.overflow_y_scroll().h_full().flex_1())
+                .h_full()
+                .flex_1()
+                .when(!sets || narrow, |d| d.overflow_y_scroll())
                 .child(
                     ui::row()
                         .flex_wrap()
@@ -720,10 +700,35 @@ impl Render for Rules {
                             div()
                                 .text_size(px(13.))
                                 .text_color(t.muted)
-                                .child("从上到下依次匹配，命中即停止"),
-                        ),
+                                .child(if sets {
+                                    format!("{} 个规则集", self.providers.len())
+                                } else {
+                                    "从上到下依次匹配，命中即停止".to_string()
+                                }),
+                        )
+                        .child(div().flex_1())
+                        .when(sets, |d| d.child(self.update_all_btn(cx)))
+                        .when(self.ready, |d| {
+                            d.child(ui::segmented(
+                                "rules-tab",
+                                vec![(Tab::Rules, "规则".into()), (Tab::Sets, "规则集".into())],
+                                &self.tab,
+                                {
+                                    let page = cx.weak_entity();
+                                    move |tab, _, cx| {
+                                        let _ = page.update(cx, |p, cx| {
+                                            p.tab = tab;
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                                false,
+                                cx,
+                            ))
+                        }),
                 )
-                .when(self.ready, |d| {
+                .when(sets, |d| d.child(self.sets_view(narrow, cx)))
+                .when(!sets && self.ready, |d| {
                     d.child(
                         Input::new(&self.search)
                             .prefix(ui::icon("search", 15., t.faint))
@@ -731,7 +736,7 @@ impl Render for Rules {
                             .cleanable(true),
                     )
                 })
-                .when(self.ready && target, |d| {
+                .when(!sets && self.ready && target, |d| {
                     d.child(self.probe_view(hit, unresolved, cx))
                 })
                 .when_some(self.error.clone(), |d, error| {
@@ -750,7 +755,7 @@ impl Render for Rules {
                             ),
                     )
                 })
-                .when_some(self.config_error.clone().filter(|_| target), |d, error| {
+                .when_some(self.config_error.clone().filter(|_| target && !sets), |d, error| {
                     d.child(
                         div()
                             .text_size(px(12.))
@@ -767,7 +772,7 @@ impl Render for Rules {
                         cx,
                     )))
                 })
-                .when(self.ready && show_empty && self.error.is_none(), |d| {
+                .when(!sets && self.ready && show_empty && self.error.is_none(), |d| {
                     d.child(ui::empty_state(
                         "list-filter",
                         if self.loading {
@@ -779,7 +784,7 @@ impl Render for Rules {
                         cx,
                     ))
                 })
-                .when(!show_empty, |d| {
+                .when(!sets && !show_empty, |d| {
                     d.child(
                         ui::panel(cx)
                             .flex_none()
@@ -806,9 +811,7 @@ impl Render for Rules {
             .size_full()
             .min_h_0()
             .flex()
-            .when(stacked, |d| d.flex_col().overflow_y_scroll())
-            .when(!stacked, |d| d.overflow_hidden())
+            .overflow_hidden()
             .child(main)
-            .when(self.ready, |d| d.child(self.provider_view(stacked, cx)))
     }
 }

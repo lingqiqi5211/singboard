@@ -8,7 +8,7 @@ use std::{collections::HashSet, ops::Range, rc::Rc};
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
-    ListState, ParentElement, Render, StatefulInteractiveElement, Styled, StyledText,
+    ListState, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledText,
     Window, div, list, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
@@ -55,7 +55,6 @@ struct LogsPage {
     threshold: Level,
     total: usize,
     matching: usize,
-    counts: [usize; LEVELS.len()],
     filtered: Rc<Vec<Rc<Line>>>,
     list: ListState,
     list_focus: FocusHandle,
@@ -170,7 +169,6 @@ impl LogsPage {
             threshold: Level::Info,
             total: 0,
             matching: 0,
-            counts: [0; LEVELS.len()],
             filtered: Rc::new(Vec::new()),
             list,
             list_focus,
@@ -198,7 +196,6 @@ impl LogsPage {
         self.threshold = level;
         self.filtered_query = Rc::from(self.query.as_str());
         let mut filtered = Vec::new();
-        self.counts = [0; LEVELS.len()];
         self.total = 0;
         self.matching = 0;
         for line in store.display_history() {
@@ -209,11 +206,6 @@ impl LogsPage {
                 continue;
             }
             self.total += 1;
-            for (count, (threshold, _)) in self.counts.iter_mut().zip(LEVELS) {
-                if line.level.is_none_or(|level| level >= threshold) {
-                    *count += 1;
-                }
-            }
             if line.level.is_none_or(|entry_level| entry_level >= level)
                 && (self.query.is_empty() || line.message.to_lowercase().contains(&self.query))
             {
@@ -384,7 +376,6 @@ impl LogsPage {
     fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = tk(cx);
         let state = self.store.read(cx);
-        let following_core = state.choice.is_none();
         let paused = state.paused();
         ui::row()
             .flex_none()
@@ -402,56 +393,26 @@ impl LogsPage {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("日志"),
             )
-            .child(
-                ui::row()
-                    .flex_none()
-                    .gap(px(2.))
-                    .p(px(3.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(t.line)
-                    .bg(ui::surface_color(t.raised, cx))
-                    .children(LEVELS.into_iter().zip(self.counts).map(
-                        |((level, label), count)| {
-                            let selected = match state.threshold() {
-                                Level::Fatal | Level::Panic => level == Level::Error,
-                                actual => level == actual,
-                            };
-                            ui::row()
-                                .id(("log-level", level as usize))
-                                .h(px(26.))
-                                .px(px(10.))
-                                .gap(px(4.))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_size(px(13.))
-                                .text_color(if selected { t.text } else { t.muted })
-                                .when(selected, |d| d.bg(t.hover).shadow_sm())
-                                .hover(move |d| d.bg(t.hover).text_color(t.text))
-                                .child(label)
-                                .child(
-                                    ui::mono(div())
-                                        .text_size(px(11.))
-                                        .text_color(t.faint)
-                                        .child(format_count(count)),
-                                )
-                                .on_click(cx.listener(move |page, _, _, cx| {
-                                    page.store
-                                        .update(cx, |logs, cx| logs.set_level(Some(level), cx));
-                                }))
-                        },
-                    )),
-            )
-            .child(
-                Checkbox::new("logs-follow-core")
-                    .label("跟随内核级别")
-                    .checked(following_core)
-                    .on_change(cx.listener(|page, checked: &bool, _, cx| {
-                        page.store.update(cx, |logs, cx| {
-                            logs.set_level((!*checked).then_some(logs.threshold()), cx);
+            .child({
+                // Fatal/Panic thresholds come from the core level and read as "错误" here.
+                let selected = match state.threshold() {
+                    Level::Fatal | Level::Panic => Level::Error,
+                    actual => actual,
+                };
+                let page = cx.weak_entity();
+                ui::segmented(
+                    "log-level",
+                    LEVELS.iter().map(|(level, label)| (*level, SharedString::from(*label))).collect(),
+                    &selected,
+                    move |level, _, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.store.update(cx, |logs, cx| logs.set_level(Some(level), cx));
                         });
-                    })),
-            )
+                    },
+                    false,
+                    cx,
+                )
+            })
             .child(div().flex_1())
             .child(
                 div().flex_none().w(px(220.)).h(px(32.)).child(
@@ -606,6 +567,7 @@ impl LogsPage {
             let line = &lines[index];
             if line.is_marker() {
                 return ui::row()
+                    .w_full()
                     .gap(px(12.))
                     .px(px(28.))
                     .py(px(2.))
@@ -634,6 +596,7 @@ impl LogsPage {
             let weak = page.clone();
             ui::row()
                 .id(("log-line", seq as usize))
+                .w_full()
                 .items_start()
                 .gap(px(12.))
                 .px(px(28.))
@@ -679,7 +642,9 @@ impl LogsPage {
 
     fn footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = tk(cx);
-        let core = self.store.read(cx).core_level.name();
+        let state = self.store.read(cx);
+        let core = state.core_level.name();
+        let following_core = state.choice.is_none();
         let total = format!(
             "{} / {} 行",
             format_count(self.total),
@@ -706,6 +671,16 @@ impl LogsPage {
                     .gap(px(4.))
                     .child("内核级别")
                     .child(ui::mono(div()).child(core)),
+            )
+            .child(
+                Checkbox::new("logs-follow-core")
+                    .label("跟随内核级别")
+                    .checked(following_core)
+                    .on_change(cx.listener(|page, checked: &bool, _, cx| {
+                        page.store.update(cx, |logs, cx| {
+                            logs.set_level((!*checked).then_some(logs.threshold()), cx);
+                        });
+                    })),
             )
             .child(div().flex_1())
             .child(

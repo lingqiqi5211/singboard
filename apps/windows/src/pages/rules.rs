@@ -24,6 +24,14 @@ use crate::{
     },
 };
 
+/// Rules and rule sets are separate tabs so neither list is squeezed into a side column.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Rules,
+    Sets,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct RuleSource {
     dir: String,
@@ -72,6 +80,7 @@ struct Rules {
     detail_search: Entity<InputState>,
     query: String,
     detail: Detail,
+    tab: Tab,
     probe: Probe,
     ready: bool,
     loading: bool,
@@ -146,6 +155,7 @@ pub fn create(window: &mut Window, cx: &mut App) -> AnyView {
             detail_search,
             query: String::new(),
             detail: Detail::default(),
+            tab: Tab::Rules,
             probe: Probe::default(),
             ready,
             loading: false,
@@ -327,15 +337,16 @@ impl Rules {
         }));
     }
 
-    fn select(&mut self, tag: &str, toggle: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open a rule set in the rule-set tab (from its list row or a tag in a rule).
+    fn select(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.providers.iter().any(|p| p.name == tag) {
             return;
         }
-        let close = toggle && self.detail.selected.as_deref() == Some(tag);
-        self.detail = Detail::default();
-        self.detail_search
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        if !close {
+        self.tab = Tab::Sets;
+        if self.detail.selected.as_deref() != Some(tag) {
+            self.detail = Detail::default();
+            self.detail_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
             self.detail.selected = Some(tag.to_owned());
             self.load_detail(cx);
         }

@@ -1,4 +1,4 @@
-//! Connections table and docked detail pane.
+//! Connections table; a selected connection opens in a detail dialog.
 
 mod detail;
 pub(super) mod feed;
@@ -96,6 +96,8 @@ struct Connections {
     shown_rows: Rc<Vec<Rc<Row>>>,
     selected: Option<Rc<Row>>,
     geo: detail::Geo,
+    /// Modal id of the open detail dialog.
+    detail_modal: Option<u64>,
     epoch: u64,
     closing: HashSet<String>,
     closing_request: bool,
@@ -144,8 +146,7 @@ impl Connections {
             let feed = store.read(cx);
             if page.epoch != feed.epoch {
                 page.epoch = feed.epoch;
-                page.selected = None;
-                page.geo = detail::Geo::default();
+                page.clear_selection(cx);
                 page.paused = None;
                 page.closing.clear();
                 page.closing_request = false;
@@ -199,6 +200,7 @@ impl Connections {
             shown_rows: Rc::default(),
             selected: None,
             geo: detail::Geo::default(),
+            detail_modal: None,
             epoch: store.read(cx).epoch,
             closing: HashSet::new(),
             closing_request: false,
@@ -213,8 +215,7 @@ impl Connections {
     fn pick_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
-            self.selected = None;
-            self.geo = detail::Geo::default();
+            self.clear_selection(cx);
             self.reset_order();
             cx.notify();
         }
@@ -227,11 +228,62 @@ impl Connections {
         }
     }
 
-    fn select_row(&mut self, row: Rc<Row>, cx: &mut Context<Self>) {
-        let ip = detail::public_ip(&row.conn);
+    /// Highlight `row`; `open` also shows it in the detail dialog (click or Enter).
+    fn select_row(&mut self, row: Rc<Row>, open: bool, cx: &mut Context<Self>) {
         self.selected = Some(row);
-        self.geo.select(ip, cx);
+        if open {
+            self.open_detail(cx);
+        }
         cx.notify();
+    }
+
+    fn open_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = &self.selected else { return };
+        self.geo.select(detail::public_ip(&row.conn), cx);
+        if self.detail_modal.is_none() {
+            let page = cx.entity();
+            let weak = page.downgrade();
+            let dialog = cx.new(|cx| detail::Dialog::new(page, cx));
+            let dismiss: modal::Action = Rc::new(move |window, cx| {
+                let _ = weak.update(cx, |page, cx| page.close_detail(window, cx));
+            });
+            self.detail_modal = Some(modal::open(cx, dialog.into(), 620., Some(dismiss)));
+        }
+    }
+
+    fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.detail_modal.take() {
+            modal::close(cx, id);
+        }
+        self.geo = detail::Geo::default();
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.geo = detail::Geo::default();
+        if let Some(id) = self.detail_modal.take() {
+            modal::close(cx, id);
+        }
+    }
+
+    /// Detail dialog body for the selected connection, as of the current (or paused) snapshot.
+    fn detail_body(&self, view: &Entity<Self>, cx: &App) -> Option<Div> {
+        let row = self.selected.as_ref()?;
+        let feed = feed::entity(cx).read(cx);
+        let live = service::entity(cx).read(cx).running() && feed.status == SocketState::Open;
+        let open = live && feed.snapshot.active.iter().any(|r| r.conn.id == row.conn.id);
+        let now = self.paused.as_ref().map_or_else(now_ms, |(_, at)| *at);
+        Some(detail::panel(
+            row,
+            &self.geo,
+            now,
+            open,
+            self.closing_request || self.closing.contains(&row.conn.id),
+            view,
+            cx,
+        ))
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -460,6 +512,10 @@ impl Connections {
             "pagedown" => (index.unwrap_or(0) + 10).min(last),
             "home" => 0,
             "end" => last,
+            "enter" if !event.is_held => {
+                self.open_detail(cx);
+                return;
+            }
             "delete" if self.tab == Tab::Active && !event.is_held => {
                 if let Some(row) = &self.selected {
                     self.ask_disconnect(Disconnect::One(row.conn.id.clone()), cx);
@@ -469,7 +525,7 @@ impl Connections {
             _ => return,
         };
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
-        self.select_row(self.shown_rows[next].clone(), cx);
+        self.select_row(self.shown_rows[next].clone(), false, cx);
     }
 }
 
@@ -659,7 +715,7 @@ impl Render for Connections {
                     render_row(&row, age, sel, ended, current || (!live && is_active), cx).on_click(
                         move |_, window, cx| {
                             window.focus(&focus, cx);
-                            on_press.update(cx, |page, cx| page.select_row(row.clone(), cx));
+                            on_press.update(cx, |page, cx| page.select_row(row.clone(), true, cx));
                         },
                     )
                 })
@@ -719,18 +775,6 @@ impl Render for Connections {
                             }),
                     ),
             );
-        let detail = self.selected.as_ref().map(|row| {
-            let open = active.contains(&row.conn.id);
-            detail::panel(
-                row,
-                &self.geo,
-                now,
-                open,
-                self.closing_request || self.closing.contains(&row.conn.id),
-                &view,
-                cx,
-            )
-        });
         ui::col()
             .size_full()
             .min_h_0()
@@ -767,8 +811,7 @@ impl Render for Connections {
                     .min_w_0()
                     .border_t_1()
                     .border_color(t.line)
-                    .child(body)
-                    .when_some(detail, |d, pane| d.child(pane)),
+                    .child(body),
             )
             .when(live || self.paused.is_some(), |d| {
                 d.child(

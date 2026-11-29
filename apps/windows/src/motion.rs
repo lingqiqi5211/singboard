@@ -14,6 +14,8 @@ use gpui::{
 
 /// Page switch entrance.
 pub const PAGE_MS: u64 = 240;
+/// Section switch inside a page.
+pub const SECTION_MS: u64 = 200;
 /// Modals, palette and popovers.
 pub const POP_MS: u64 = 180;
 /// Card entrance used by staggered page intros.
@@ -53,18 +55,38 @@ pub fn enter<E: IntoElement + Styled + 'static>(
     })
 }
 
-/// Page switch: fade, rise 10 px and drift `dx` pixels (sign = navigation direction).
+/// Page switch: fade while sliding in vertically from `dy` pixels. Navigation lists are
+/// vertical, so moving down the list brings the page up from below (`dy > 0`) and moving up
+/// brings it down from above.
 pub fn page_enter<E: IntoElement + Styled + 'static>(
     el: E,
     id: impl Into<ElementId>,
-    dx: f32,
+    dy: f32,
 ) -> AnimationElement<E> {
     let anim = Animation::new(Duration::from_millis(PAGE_MS)).with_easing(ease_out_cubic);
     el.with_animation(id, anim, move |el, t| {
         let t = t.clamp(0., 1.);
-        let rest = 1. - t;
-        el.opacity(t).relative().top(px(rest * 10.)).left(px(rest * dx))
+        el.opacity(t).relative().top(px((1. - t) * dy))
     })
+}
+
+/// Secondary navigation (settings sections, list → detail): a shorter, smaller version of
+/// [`page_enter`] so it reads as nested inside the page.
+pub fn section_enter<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    dy: f32,
+) -> AnimationElement<E> {
+    let anim = Animation::new(Duration::from_millis(SECTION_MS)).with_easing(ease_out_cubic);
+    el.with_animation(id, anim, move |el, t| {
+        let t = t.clamp(0., 1.);
+        el.opacity(t).relative().top(px((1. - t) * dy))
+    })
+}
+
+/// Signed slide distance for moving from list index `from` to `to`.
+pub fn list_dir(from: usize, to: usize, distance: f32) -> f32 {
+    if to >= from { distance } else { -distance }
 }
 
 /// Like [`enter`] but holds the hidden state for `delay_ms` first (staggered intros).

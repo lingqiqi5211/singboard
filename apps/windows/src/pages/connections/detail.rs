@@ -1,10 +1,11 @@
-//! Detail pane for a selected connection.
+//! Detail dialog for a selected connection.
 
 use std::{net::IpAddr, rc::Rc};
 
 use gpui::{
-    App, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    App, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px,
 };
 use serde::Deserialize;
 
@@ -18,6 +19,25 @@ use super::{
     Connections, Disconnect, dim, duration,
     feed::{Row, host, known, process, rule, with_port},
 };
+
+/// Modal body that follows the page's selection, live stats and geo lookup.
+pub(super) struct Dialog {
+    page: Entity<Connections>,
+}
+
+impl Dialog {
+    pub(super) fn new(page: Entity<Connections>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&page, |_, _, cx| cx.notify()).detach();
+        Self { page }
+    }
+}
+
+impl Render for Dialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.page.clone();
+        page.read(cx).detail_body(&page, cx).unwrap_or_else(div)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Geo {
@@ -165,76 +185,82 @@ pub(super) fn panel(
             cx,
         ));
     }
-    let fields = [
+    let left = [
         ("规则", rule(c).to_owned(), true),
-        ("规则内容", known(&c.rule_payload).into(), true),
-        ("位置", place, false),
-        ("运营商", isp, false),
-        ("嗅探域名", known(&meta.sniff_host).into(), true),
         ("入站", known(&meta.kind).into(), true),
         ("来源", with_port(&meta.source_ip, &meta.source_port), true),
         ("DNS 模式", known(&meta.dns_mode).into(), true),
+        ("嗅探域名", known(&meta.sniff_host).into(), true),
+    ];
+    let right = [
+        ("位置", place, false),
+        ("运营商", isp, false),
         ("进程", process(c).into(), false),
-        ("路径", known(&meta.process_path).into(), true),
         ("开始于", known(&c.start).into(), true),
         ("时长", duration(row, now), true),
     ];
+    let wide = [
+        ("规则内容", known(&c.rule_payload).into(), true),
+        ("路径", known(&meta.process_path).into(), true),
+    ];
+    let column = |items: [(&'static str, String, bool); 5]| {
+        ui::col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(8.))
+            .children(items.into_iter().map(|(label, value, mono)| field(label, value, mono, cx)))
+    };
     ui::col()
-        .w(px(340.))
-        .h_full()
-        .flex_none()
-        .border_l_1()
-        .border_color(t.line)
-        .bg(ui::surface_color(t.panel, cx))
+        .min_h_0()
+        .child(
+            ui::row()
+                .flex_none()
+                .items_start()
+                .gap(px(8.))
+                .px(px(20.))
+                .pt(px(18.))
+                .pb(px(14.))
+                .child(
+                    ui::col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(name),
+                        )
+                        .child(ui::mono(dim(
+                            format!(
+                                "{} · {}",
+                                with_port(&meta.destination_ip, &meta.destination_port),
+                                known(&meta.network).to_uppercase()
+                            ),
+                            cx,
+                        ))),
+                )
+                .child(
+                    ui::btn("connection-detail-close")
+                        .small()
+                        .ghost()
+                        .icon("x")
+                        .tooltip("关闭（Esc）")
+                        .on_click(move |_, window, cx| {
+                            close.update(cx, |page, cx| page.close_detail(window, cx))
+                        }),
+                ),
+        )
         .child(
             ui::col()
                 .id("connection-detail")
-                .size_full()
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
-                .px(px(18.))
-                .py(px(16.))
+                .px(px(20.))
+                .pb(px(18.))
                 .gap(px(16.))
-                .child(
-                    ui::row()
-                        .items_start()
-                        .gap(px(8.))
-                        .flex_none()
-                        .child(
-                            ui::col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(name),
-                                )
-                                .child(ui::mono(dim(
-                                    format!(
-                                        "{} · {}",
-                                        with_port(&meta.destination_ip, &meta.destination_port),
-                                        known(&meta.network).to_uppercase()
-                                    ),
-                                    cx,
-                                ))),
-                        )
-                        .child(
-                            ui::btn("connection-detail-close")
-                                .small()
-                                .ghost()
-                                .icon("x")
-                                .tooltip("关闭详情")
-                                .on_click(move |_, window, cx| {
-                                    close.update(cx, |page, cx| {
-                                        page.selected = None;
-                                        page.geo = Geo::default();
-                                        window.focus(&page.list_focus, cx);
-                                        cx.notify();
-                                    })
-                                }),
-                        ),
-                )
                 .child(
                     ui::row()
                         .gap(px(10.))
@@ -264,61 +290,73 @@ pub(super) fn panel(
                         .child(chain),
                 )
                 .child(
+                    ui::row()
+                        .flex_none()
+                        .items_start()
+                        .gap(px(24.))
+                        .child(column(left))
+                        .child(
+                            column(right)
+                                .when_some(asn, |d, value| d.child(field("ASN", value, true, cx))),
+                        ),
+                )
+                .child(
                     ui::col()
                         .flex_none()
                         .gap(px(8.))
                         .children(
-                            fields
-                                .into_iter()
+                            wide.into_iter()
                                 .map(|(label, value, mono)| field(label, value, mono, cx)),
                         )
-                        .when_some(asn, |d, value| d.child(field("ASN", value, true, cx)))
                         .when(failed, |d| {
                             d.child(
-                                ui::btn("connection-geo-retry")
-                                    .small()
-                                    .label("重试位置查询")
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(ip) = ip {
-                                            retry.update(cx, |page, cx| page.geo.lookup(ip, cx));
-                                        }
-                                    }),
+                                div().child(
+                                    ui::btn("connection-geo-retry")
+                                        .small()
+                                        .label("重试位置查询")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(ip) = ip {
+                                                retry.update(cx, |page, cx| {
+                                                    page.geo.lookup(ip, cx)
+                                                });
+                                            }
+                                        }),
+                                ),
                             )
                         }),
-                )
-                .child(
-                    ui::row()
-                        .mt_auto()
-                        .gap(px(8.))
-                        .flex_none()
-                        .when(row.closed.is_none(), |d| {
-                            d.child(
-                                ui::btn("connection-detail-disconnect")
-                                    .danger()
-                                    .label(if closing {
-                                        "正在断开…"
-                                    } else {
-                                        "断开连接"
-                                    })
-                                    .disabled(!live || closing)
-                                    .tooltip("断开连接（Delete）")
-                                    .on_click(move |_, _, cx| {
-                                        disconnect.update(cx, |page, cx| {
-                                            page.ask_disconnect(Disconnect::One(id.clone()), cx)
-                                        })
-                                    }),
-                            )
-                        })
-                        .child(
-                            ui::btn("connection-copy-host")
-                                .label("复制主机")
-                                .disabled(copy == "—")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                    toast::info(cx, "已复制主机");
-                                }),
-                        ),
                 ),
+        )
+        .child(
+            ui::row()
+                .flex_none()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(14.))
+                .border_t_1()
+                .border_color(t.line)
+                .child(
+                    ui::btn("connection-copy-host")
+                        .label("复制主机")
+                        .disabled(copy == "—")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            toast::info(cx, "已复制主机");
+                        }),
+                )
+                .when(row.closed.is_none(), |d| {
+                    d.child(
+                        ui::btn("connection-detail-disconnect")
+                            .danger()
+                            .label(if closing { "正在断开…" } else { "断开连接" })
+                            .disabled(!live || closing)
+                            .on_click(move |_, _, cx| {
+                                disconnect.update(cx, |page, cx| {
+                                    page.ask_disconnect(Disconnect::One(id.clone()), cx)
+                                })
+                            }),
+                    )
+                }),
         )
 }
 
@@ -330,7 +368,7 @@ fn field(label: &'static str, value: String, mono: bool, cx: &App) -> Div {
         .child(
             div()
                 .flex_none()
-                .w(px(76.))
+                .w(px(64.))
                 .text_color(ui::tk(cx).faint)
                 .child(label),
         )

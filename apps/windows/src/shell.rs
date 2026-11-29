@@ -223,8 +223,8 @@ pub struct Shell {
     /// The entering page renders uncached so the fade/rise reaches its content.
     shown: Page,
     entering: Option<Task<()>>,
-    /// Horizontal drift of the entering page: positive when moving down the sidebar.
-    enter_dx: f32,
+    /// Vertical offset the entering page slides in from: positive when moving down the sidebar.
+    enter_dy: f32,
     _subs: Vec<Subscription>,
 }
 
@@ -239,7 +239,7 @@ impl Shell {
                 let page = nav::current(cx);
                 if page != this.shown {
                     let index = |p: Page| Page::ALL.iter().position(|x| *x == p).unwrap_or(0);
-                    this.enter_dx = if index(page) > index(this.shown) { 14. } else { -14. };
+                    this.enter_dy = crate::motion::list_dir(index(this.shown), index(page), 18.);
                     this.shown = page;
                     this.entering = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor()
@@ -285,7 +285,7 @@ impl Shell {
             drop_queue: vec![],
             shown: nav::current(cx),
             entering: None,
-            enter_dx: 0.,
+            enter_dy: 0.,
             _subs: subs,
         };
         s.page_view(Page::Proxies, window, cx);
@@ -417,6 +417,9 @@ impl Render for Shell {
                 ui::col()
                     .absolute()
                     .inset_0()
+                    // One frame layer under titlebar, sidebar and the page layer's rounded corner,
+                    // so the corner never shows a different shade than the frame around it.
+                    .bg(with_alpha(t.panel, layer_alpha(cx, 0.3, 0.)))
                     .child(
                         self.titlebar
                             .clone()
@@ -452,7 +455,7 @@ impl Render for Shell {
                                             }
                                         }),
                                         ("page-enter", page as usize),
-                                        self.enter_dx,
+                                        self.enter_dy,
                                     )),
                             ),
                     ),
@@ -692,7 +695,6 @@ impl Render for TitleBar {
             .flex_row()
             .items_center()
             .size_full()
-            .bg(with_alpha(t.panel, layer_alpha(cx, 0.32, 0.)))
             .pl(px(14.))
             .gap(px(if narrow { 5. } else { 14. }))
             .child(
@@ -970,7 +972,6 @@ pub fn profile_status(cx: &App) -> ProfileStatus {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tk(cx);
         let current = nav::current(cx);
         let selected = Page::ALL.iter().position(|p| *p == current).unwrap_or(0);
         let items: Vec<_> = Page::ALL
@@ -980,7 +981,6 @@ impl Render for Sidebar {
             .collect();
         ui::col()
             .size_full()
-            .bg(with_alpha(t.panel, layer_alpha(cx, 0.28, 0.)))
             .px(px(8.))
             .pt(px(10.))
             .pb(px(10.))

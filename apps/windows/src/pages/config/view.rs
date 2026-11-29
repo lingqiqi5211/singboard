@@ -355,12 +355,15 @@ impl ConfigPage {
             .child(
                 ui::btn("validate-config")
                     .label("校验")
+                    .ghost()
                     .disabled(!can_edit)
                     .on_click(cx.listener(|page, _, window, cx| page.validate(window, cx))),
             )
+            .child(div().w(px(1.)).h(px(18.)).mx(px(6.)).bg(t.line2))
             .child(
                 ui::btn("save-config")
-                    .label("保存  Ctrl S")
+                    .label("保存")
+                    .tooltip("Ctrl+S")
                     .primary()
                     .disabled(!can_edit || clean)
                     .on_click(
@@ -371,12 +374,13 @@ impl ConfigPage {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(ui::surface_color(t.bg, cx))
             .child(
                 ui::row()
                     .flex_none()
                     .flex_wrap()
                     .gap(px(10.))
-                    .pt(px(14.))
+                    .pt(px(16.))
                     .pb(px(10.))
                     .px(px(20.))
                     .child(details)
@@ -412,17 +416,17 @@ impl ConfigPage {
                 ui::row()
                     .id(SharedString::from(format!("config-module-{label}")))
                     .flex_none()
-                    .h(px(32.))
-                    .px(px(12.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if selected { t.line2 } else { t.line })
-                    .bg(if selected { t.hover } else { t.panel })
-                    .text_color(if selected { t.text } else { t.muted })
-                    .text_size(px(12.))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(ui::R_SM))
+                    .when(selected, |d| {
+                        d.bg(t.accent_weak).text_color(t.accent).font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |d| d.text_color(t.muted))
+                    .text_size(px(12.5))
                     .when(!locked, |d| {
                         d.cursor_pointer()
-                            .hover(|s| s.bg(t.hover))
+                            .when(!selected, |d| d.hover(|s| s.bg(t.hover).text_color(t.text)))
                             .on_click(cx.listener(move |page, _, window, cx| {
                                 page.select_module(name.clone(), window, cx)
                             }))
@@ -436,10 +440,11 @@ impl ConfigPage {
             .w_full()
             .min_w_0()
             .overflow_x_scroll()
-            .gap(px(4.))
-            .pt(px(2.))
-            .pb(px(10.))
+            .gap(px(2.))
+            .pb(px(8.))
             .px(px(16.))
+            .border_b_1()
+            .border_color(t.line)
             .children(tabs)
             .into_any_element()
     }
@@ -455,8 +460,7 @@ impl ConfigPage {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_hidden()
-            .bg(ui::surface_color(t.bg, cx));
+            .overflow_hidden();
         if self.loading {
             return area.child(ui::empty_state("file-code", "正在读取配置…", None, cx));
         }
@@ -554,7 +558,6 @@ impl ConfigPage {
             .gap(px(14.))
             .border_t_1()
             .border_color(t.line)
-            .bg(ui::surface_color(t.panel, cx))
             .text_color(t.muted)
             .text_size(px(12.))
             .when(self.doc.is_some(), |d| {

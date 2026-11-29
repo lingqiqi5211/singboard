@@ -168,6 +168,8 @@ pub fn observe_panel_updates<T: 'static>(cx: &mut Context<T>) -> Subscription {
 
 struct Settings {
     section: Section,
+    /// Offset the section content slides in from: positive when moving down the list.
+    enter_dy: f32,
     scroll: ScrollHandle,
     service: service::ServiceSettings,
     endpoints: endpoints::Endpoints,
@@ -226,6 +228,7 @@ impl Settings {
         ];
         let mut settings = Self {
             section,
+            enter_dy: 0.,
             scroll: ScrollHandle::new(),
             service: service::ServiceSettings::new(&cfg, window, cx),
             endpoints: endpoints::Endpoints::default(),
@@ -242,6 +245,8 @@ impl Settings {
 
     fn select(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
+            let index = |s: Section| Section::ALL.iter().position(|x| *x == s).unwrap_or(0);
+            self.enter_dy = crate::motion::list_dir(index(self.section), index(section), 12.);
             self.section = section;
             self.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
@@ -254,6 +259,7 @@ impl Render for Settings {
         let t = ui::tk(cx);
         let cfg = appcfg::get(cx);
         let section = self.section;
+        let selected_index = Section::ALL.iter().position(|x| *x == section).unwrap_or(0);
         let content = match section {
             Section::Core => self.render_service(&cfg, cx),
             Section::Endpoints => self.render_endpoints(&cfg, cx),
@@ -277,7 +283,6 @@ impl Render for Settings {
                     .border_color(t.line)
                     .px(px(10.))
                     .py(px(18.))
-                    .gap(px(2.))
                     .child(
                         div()
                             .ml(px(8.))
@@ -286,24 +291,41 @@ impl Render for Settings {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("设置"),
                     )
-                    .children(Section::ALL.into_iter().enumerate().map(|(i, item)| {
-                        let selected = item == section;
-                        ui::row()
-                            .id(("settings-category", i))
-                            .h(px(34.))
-                            .px(px(10.))
-                            .items_center()
-                            .rounded(px(10.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .text_color(if selected { t.text } else { t.muted })
-                            .when(selected, |d| {
-                                d.bg(t.accent_weak).font_weight(FontWeight::MEDIUM)
-                            })
-                            .hover(|d| d.bg(t.hover).text_color(t.text))
-                            .on_click(cx.listener(move |this, _, _, cx| this.select(item, cx)))
-                            .child(item.title())
-                    })),
+                    .child(
+                        ui::col()
+                            .relative()
+                            .gap(px(CATEGORY_GAP))
+                            // Selection fill gliding between items, drawn under them.
+                            .child(crate::motion::slide(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(CATEGORY_H))
+                                    .rounded(px(10.))
+                                    .bg(t.accent_weak),
+                                "settings-category-indicator",
+                                selected_index as f32 * (CATEGORY_H + CATEGORY_GAP),
+                                |d, y| d.top(px(y)),
+                            ))
+                            .children(Section::ALL.into_iter().enumerate().map(|(i, item)| {
+                                let selected = item == section;
+                                ui::row()
+                                    .id(("settings-category", i))
+                                    .relative()
+                                    .h(px(CATEGORY_H))
+                                    .px(px(10.))
+                                    .items_center()
+                                    .rounded(px(10.))
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .text_color(if selected { t.text } else { t.muted })
+                                    .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .when(!selected, |d| d.hover(|d| d.bg(t.hover).text_color(t.text)))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.select(item, cx)))
+                                    .child(item.title())
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -313,7 +335,7 @@ impl Render for Settings {
                     .h_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(
+                    .child(crate::motion::section_enter(
                         ui::col()
                             .w_full()
                             .min_w_0()
@@ -335,10 +357,15 @@ impl Render for Settings {
                                     .child(section.description()),
                             )
                             .child(content),
-                    ),
+                        ("settings-section", selected_index),
+                        self.enter_dy,
+                    )),
             )
     }
 }
+
+const CATEGORY_H: f32 = 34.;
+const CATEGORY_GAP: f32 = 2.;
 
 fn input_state(
     window: &mut Window,
