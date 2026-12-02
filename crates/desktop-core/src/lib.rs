@@ -21,11 +21,13 @@ pub mod ruleset;
 pub mod srs;
 pub mod update;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod autolaunch;
 #[cfg(windows)]
 pub mod launch;
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(any(windows, target_os = "macos"))]
 pub mod self_update;
 #[cfg(windows)]
 pub mod service;
@@ -96,6 +98,17 @@ impl CoreContext {
         service::protected::known_folder(&FOLDERID_RoamingAppData)
             .map(|dir| dir.join(APP_IDENTIFIER))
             .map_err(|result| format!("Failed to get app data dir: {result}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn default_data_dir() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| "Failed to get HOME directory".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join(APP_IDENTIFIER))
     }
 }
 

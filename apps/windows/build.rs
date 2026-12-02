@@ -1,17 +1,19 @@
-use std::{env, fs, path::PathBuf};
-
+#[cfg(windows)]
 fn version_parts() -> (u16, u16, u16) {
-    let raw = env::var("SINGBOARD_RELEASE_VERSION")
+    let raw = std::env::var("SINGBOARD_RELEASE_VERSION")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| env::var("CARGO_PKG_VERSION").ok())
+        .or_else(|| std::env::var("CARGO_PKG_VERSION").ok())
         .unwrap_or_default();
     let mut parts = raw.trim().trim_start_matches('v').split('.');
     let mut next = || parts.next().and_then(|p| p.split('-').next()).and_then(|p| p.parse().ok()).unwrap_or(0);
     (next(), next(), next())
 }
 
+#[cfg(windows)]
 fn main() {
+    use std::{env, fs, path::PathBuf};
+
     // The service helper is embedded so the panel can install and update it. Release builds take
     // it from SINGBOARD_SERVICE_HOST (set by scripts/build.ps1); local builds fall back to the
     // release helper in the shared target directory.
@@ -42,3 +44,6 @@ fn main() {
         .manifest_required()
         .expect("compile Windows resources");
 }
+
+#[cfg(not(windows))]
+fn main() {}

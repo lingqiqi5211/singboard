@@ -24,6 +24,34 @@ use gpui::{
     point, px, size,
 };
 
+#[cfg(target_os = "macos")]
+gpui::actions!(macos_menu, [QuitApp, HideApp, Undo, Redo, Cut, Copy, Paste, SelectAll]);
+
+#[cfg(target_os = "macos")]
+fn init_macos_menus(cx: &mut App) {
+    use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
+    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.set_menus([
+        Menu::new("Singboard").items([
+            MenuItem::os_submenu("服务", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("隐藏 Singboard", HideApp),
+            MenuItem::separator(),
+            MenuItem::action("退出 Singboard", QuitApp),
+        ]),
+        Menu::new("编辑").items([
+            MenuItem::os_action("撤销", Undo, OsAction::Undo),
+            MenuItem::os_action("重做", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("剪切", Cut, OsAction::Cut),
+            MenuItem::os_action("复制", Copy, OsAction::Copy),
+            MenuItem::os_action("粘贴", Paste, OsAction::Paste),
+            MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
+        ]),
+    ]);
+}
+
 const DEFAULT_W: f32 = 1100.;
 const DEFAULT_H: f32 = 700.;
 
@@ -63,22 +91,34 @@ fn save_window_state(window: &gpui::Window, cx: &mut App) {
 }
 
 fn main() {
-    use desktop_core::{autolaunch, launch};
+    use desktop_core::autolaunch;
     let args: Vec<_> = std::env::args().collect();
-    if let Some(result) = launch::dispatch(&args, backend::EMBEDDED_HELPER) {
+    #[cfg(windows)]
+    if let Some(result) = desktop_core::launch::dispatch(&args, backend::EMBEDDED_HELPER) {
         if let Err(e) = result { eprintln!("{e}"); std::process::exit(1); }
         return;
     }
-    let hidden = args.iter().any(|s| s == launch::HIDDEN_FLAG);
+    let hidden = args.iter().any(|s| s == autolaunch::HIDDEN_FLAG);
     let (commands, receiver) = async_channel::unbounded();
     match native::primary_instance(hidden, commands.clone()) {
         Ok(false) => return,
         Err(e) => { eprintln!("启动失败：{e}"); std::process::exit(1); }
         Ok(true) => {}
     }
-    launch::cleanup_staging();
+    #[cfg(windows)]
+    desktop_core::launch::cleanup_staging();
+    #[cfg(not(windows))]
+    desktop_core::self_update::cleanup_staging();
     autolaunch::repair_auto_launch_path();
-    gpui_kit::application().with_assets(assets::Assets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(assets::Assets);
+    #[cfg(target_os = "macos")]
+    {
+        let reopen_tx = commands.clone();
+        app.on_reopen(move |_| {
+            let _ = reopen_tx.try_send(native::Command::Show);
+        });
+    }
+    app.run(move |cx| {
         gpui_kit::init(cx);
         assets::register_fonts(cx);
         cx.on_app_quit(|_| persistence::flush()).detach();
@@ -96,6 +136,8 @@ fn main() {
         cx.set_global(t);
         theme::apply_component_theme(&t, false, cx);
 
+        #[cfg(target_os = "macos")]
+        init_macos_menus(cx);
         let hidden = match native::install_tray(commands, cx) {
             Ok(()) => hidden,
             Err(e) => { eprintln!("创建托盘失败：{e}"); false }
@@ -107,7 +149,11 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("Singboard".into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position: if cfg!(target_os = "macos") {
+                    Some(point(px(12.), px(14.)))
+                } else {
+                    None
+                },
             }),
             window_min_size: Some(size(px(800.), px(500.))),
             app_owns_titlebar_drag: true,

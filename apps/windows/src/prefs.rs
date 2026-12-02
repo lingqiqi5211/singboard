@@ -69,10 +69,12 @@ pub struct Prefs {
 }
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("singboard")
+    desktop_core::CoreContext::default_data_dir().unwrap_or_else(|_| {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("singboard")
+    })
 }
 
 fn prefs_path() -> PathBuf {

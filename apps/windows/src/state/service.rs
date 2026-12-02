@@ -272,11 +272,13 @@ pub fn start_core(cx: &mut App) -> Task<Result<(), String>> {
         return Task::ready(Ok(()));
     }
     let cfg = super::appcfg::get(cx);
+    let singbox_path = cfg.singbox_path.clone();
+    let working_dir = cfg.working_dir.clone();
     let endpoint = super::clash::Endpoint::current(cx);
     cx.spawn(async move |cx| {
         let r = async {
             prepare_core_start(cfg).await?;
-            backend::service_start().await?;
+            backend::service_start(singbox_path, working_dir).await?;
             Ok::<(), String>(())
         }
         .await;
@@ -296,11 +298,13 @@ pub fn restart_core(cx: &mut App) -> Task<Result<(), String>> {
         return Task::ready(Ok(()));
     }
     let cfg = super::appcfg::get(cx);
+    let singbox_path = cfg.singbox_path.clone();
+    let working_dir = cfg.working_dir.clone();
     let endpoint = super::clash::Endpoint::current(cx);
     cx.spawn(async move |cx| {
         let r = async {
             prepare_core_start(cfg).await?;
-            backend::service_restart().await?;
+            backend::service_restart(singbox_path, working_dir).await?;
             Ok::<(), String>(())
         }
         .await;

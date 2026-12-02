@@ -51,24 +51,23 @@ impl Render for ConfigPage {
                         return;
                     }
                     let key = &event.keystroke;
+                    let primary = if cfg!(target_os = "macos") {
+                        key.modifiers.platform && !key.modifiers.control
+                    } else {
+                        key.modifiers.control && !key.modifiers.platform
+                    };
                     match key.key.as_str() {
-                        "s" if key.modifiers.control
-                            && !key.modifiers.shift
-                            && !key.modifiers.alt =>
-                        {
+                        "s" if primary && !key.modifiers.shift && !key.modifiers.alt => {
                             if page.dirty() {
                                 page.save(false, false, window, cx);
                             }
                         }
-                        "/" if key.modifiers.control
-                            && !key.modifiers.shift
-                            && !key.modifiers.alt =>
-                        {
+                        "/" if primary && !key.modifiers.shift && !key.modifiers.alt => {
                             page.toggle_comment(window, cx)
                         }
                         "f" if key.modifiers.shift
                             && key.modifiers.alt
-                            && !key.modifiers.control =>
+                            && !primary =>
                         {
                             page.format_buffer(window, cx)
                         }
@@ -347,7 +346,7 @@ impl ConfigPage {
                 ui::btn("undo-config")
                     .ghost()
                     .icon("undo-2")
-                    .tooltip("撤销 Ctrl+Z")
+                    .tooltip(if cfg!(target_os = "macos") { "撤销 ⌘Z" } else { "撤销 Ctrl+Z" })
                     .disabled(!can_edit)
                     .on_click(cx.listener(|page, _, window, cx| page.history(false, window, cx))),
             )
@@ -355,7 +354,7 @@ impl ConfigPage {
                 ui::btn("redo-config")
                     .ghost()
                     .icon("redo-2")
-                    .tooltip("重做 Ctrl+Y")
+                    .tooltip(if cfg!(target_os = "macos") { "重做 ⌘⇧Z" } else { "重做 Ctrl+Y" })
                     .disabled(!can_edit)
                     .on_click(cx.listener(|page, _, window, cx| page.history(true, window, cx))),
             )
@@ -363,7 +362,7 @@ impl ConfigPage {
             .child(
                 ui::btn("comment-config")
                     .label("注释")
-                    .tooltip("Ctrl+/")
+                    .tooltip(if cfg!(target_os = "macos") { "⌘/" } else { "Ctrl+/" })
                     .ghost()
                     .disabled(!can_edit)
                     .on_click(cx.listener(|page, _, window, cx| page.toggle_comment(window, cx))),
@@ -371,7 +370,7 @@ impl ConfigPage {
             .child(
                 ui::btn("format-config")
                     .label("格式化")
-                    .tooltip("Shift+Alt+F")
+                    .tooltip(if cfg!(target_os = "macos") { "⇧⌥F" } else { "Shift+Alt+F" })
                     .ghost()
                     .disabled(!can_edit)
                     .on_click(cx.listener(|page, _, window, cx| page.format_buffer(window, cx))),
@@ -395,7 +394,7 @@ impl ConfigPage {
             .child(
                 ui::btn("save-config")
                     .label("保存")
-                    .tooltip("Ctrl+S")
+                    .tooltip(if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" })
                     .primary()
                     .disabled(!can_edit || clean)
                     .on_click(

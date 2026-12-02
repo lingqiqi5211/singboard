@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 const FALLBACK_DNS: [&str; 2] = ["223.5.5.5", "1.1.1.1"];
 
 #[cfg(not(windows))]
@@ -208,7 +208,7 @@ fn name_server(ip: IpAddr, port: u16) -> NameServerConfig {
     NameServerConfig::new(ip, true, vec![udp, tcp])
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "android"))]
 fn system_resolver() -> Result<Resolver<TokioRuntimeProvider>, String> {
     hickory_resolver::TokioResolver::builder_tokio()
         .map_err(|e| e.to_string())?
@@ -217,7 +217,7 @@ fn system_resolver() -> Result<Resolver<TokioRuntimeProvider>, String> {
         .map_err(|e| e.to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 fn system_resolver(reported: Vec<String>) -> Result<Resolver<TokioRuntimeProvider>, String> {
     let servers: Vec<IpAddr> = reported
         .iter()
@@ -256,7 +256,7 @@ fn display_dns_value(data: &hickory_resolver::proto::rr::RData) -> String {
 
 /// Resolves `domain` with `server` (`ip` or `ip:port`), or with the system
 /// resolver configuration when `server` is empty.
-#[cfg(windows)]
+#[cfg(not(target_os = "android"))]
 pub async fn dns_query(
     domain: String,
     record_type: String,
@@ -268,7 +268,7 @@ pub async fn dns_query(
 /// Resolves `domain` with `server` (`ip` or `ip:port`), or with the servers
 /// reported by `native_dns` (falling back to 223.5.5.5 / 1.1.1.1) when
 /// `server` is empty. `native_dns` is only called in that case.
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 pub async fn dns_query(
     domain: String,
     record_type: String,

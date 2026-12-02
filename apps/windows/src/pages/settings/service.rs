@@ -43,7 +43,7 @@ impl ServiceSettings {
                 window,
                 cx,
                 cfg.singbox_path.clone(),
-                "sing-box.exe 的路径",
+                if cfg!(windows) { "sing-box.exe 的路径" } else { "sing-box 的路径" },
                 false,
             ),
             directory: input_state(window, cx, cfg.working_dir.clone(), "工作目录的路径", false),
@@ -229,7 +229,7 @@ impl Settings {
                 this.service.picking = false;
                 match selected {
                     Ok(Some(path)) if !directories && !is_executable(&path) => {
-                        toast::error(cx, "请选择 .exe 可执行文件")
+                        toast::error(cx, if cfg!(windows) { "请选择 .exe 可执行文件" } else { "请选择有效的文件" })
                     }
                     Ok(Some(path)) => {
                         let target = if directories {
@@ -257,7 +257,7 @@ impl Settings {
         let executable = appcfg::normalize_windows_path(text(&self.service.executable, cx).trim());
         let directory = appcfg::normalize_windows_path(text(&self.service.directory, cx).trim());
         if !executable.is_empty() && !is_executable(Path::new(&executable)) {
-            toast::error(cx, "核心路径应指向 .exe 可执行文件");
+            toast::error(cx, if cfg!(windows) { "核心路径应指向 .exe 可执行文件" } else { "核心路径应指向有效的可执行文件" });
             return;
         }
         set_text(&self.service.executable, executable.clone(), window, cx);
@@ -266,10 +266,14 @@ impl Settings {
             cfg.singbox_path = executable;
             cfg.working_dir = directory;
         });
-        toast::info(cx, "服务路径已保存");
+        toast::info(cx, if cfg!(windows) { "服务路径已保存" } else { "核心路径已保存" });
         cx.notify();
     }
 
+    #[cfg(not(windows))]
+    fn apply_delay(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    #[cfg(windows)]
     fn apply_delay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.service.operation.is_some() {
             return;
@@ -553,44 +557,50 @@ impl Settings {
             })
             .child(setting(
                 "运行方式",
-                "Windows 服务独立于面板运行。",
-                ui::tag("服务模式", tokens.accent, cx),
+                if cfg!(target_os = "macos") {
+                    "面板直接启停 sing-box 子进程。若配置启用 TUN，请先以 sudo 在外部启动后通过 Clash API 接管。"
+                } else {
+                    "Windows 服务独立于面板运行。"
+                },
+                ui::tag(if cfg!(target_os = "macos") { "子进程" } else { "服务模式" }, tokens.accent, cx),
                 cx,
             ))
-            .child(
-                line(cx)
-                    .child(copy_block(
-                        "Windows 服务",
-                        Some(status.state.text().into()),
-                        cx,
-                    ))
-                    .child(
-                        ui::row()
-                            .gap(px(8.))
-                            .flex_wrap()
-                            .justify_end()
-                            .child(action(
-                                "install-service",
-                                Action::Install,
-                                if installed {
-                                    "重新安装"
-                                } else {
-                                    "安装服务"
-                                },
-                                busy || paths_dirty || status.state == CoreState::Unknown,
-                                false,
-                                cx,
-                            ))
-                            .child(action(
-                                "uninstall-service",
-                                Action::Uninstall,
-                                "卸载服务",
-                                busy || !installed,
-                                true,
-                                cx,
-                            )),
-                    ),
-            )
+            .when(cfg!(windows), |d| {
+                d.child(
+                    line(cx)
+                        .child(copy_block(
+                            "Windows 服务",
+                            Some(status.state.text().into()),
+                            cx,
+                        ))
+                        .child(
+                            ui::row()
+                                .gap(px(8.))
+                                .flex_wrap()
+                                .justify_end()
+                                .child(action(
+                                    "install-service",
+                                    Action::Install,
+                                    if installed {
+                                        "重新安装"
+                                    } else {
+                                        "安装服务"
+                                    },
+                                    busy || paths_dirty || status.state == CoreState::Unknown,
+                                    false,
+                                    cx,
+                                ))
+                                .child(action(
+                                    "uninstall-service",
+                                    Action::Uninstall,
+                                    "卸载服务",
+                                    busy || !installed,
+                                    true,
+                                    cx,
+                                )),
+                        ),
+                )
+            })
             .child(setting(
                 "当前代理模式",
                 "选项由当前 Clash API 提供。",
@@ -640,8 +650,12 @@ impl Settings {
             .child(
                 line(cx)
                     .child(copy_block(
-                        "服务参数",
-                        Some("安装服务时写入新路径。".into()),
+                        if cfg!(windows) { "服务参数" } else { "核心参数" },
+                        Some(if cfg!(windows) {
+                            "安装服务时写入新路径。".into()
+                        } else {
+                            "保存核心程序路径与工作目录。".into()
+                        }),
                         cx,
                     ))
                     .child(
@@ -653,30 +667,36 @@ impl Settings {
                             ),
                     ),
             )
-            .child(setting(
-                "启动延迟",
-                "登录后等待网络就绪再启动内核，修改后在下次登录生效。",
-                ui::row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().w(px(64.)).child(input(&self.service.delay, busy)))
-                    .child(description_text("秒", cx))
-                    .child(
-                        ui::btn("apply-delay")
-                            .label("应用")
-                            .disabled(
-                                busy || text(&self.service.delay, cx).trim()
-                                    == cfg.startup_delay_seconds.to_string(),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.apply_delay(window, cx)),
-                            ),
-                    ),
-                cx,
-            ))
+            .when(cfg!(windows), |d| {
+                d.child(setting(
+                    "启动延迟",
+                    "登录后等待网络就绪再启动内核，修改后在下次登录生效。",
+                    ui::row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(64.)).child(input(&self.service.delay, busy)))
+                        .child(description_text("秒", cx))
+                        .child(
+                            ui::btn("apply-delay")
+                                .label("应用")
+                                .disabled(
+                                    busy || text(&self.service.delay, cx).trim()
+                                        == cfg.startup_delay_seconds.to_string(),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.apply_delay(window, cx)),
+                                ),
+                        ),
+                    cx,
+                ))
+            })
             .child(setting(
                 "开机自启",
-                "登录 Windows 后自动打开面板。",
+                if cfg!(target_os = "macos") {
+                    "登录 macOS 后自动打开面板。"
+                } else {
+                    "登录 Windows 后自动打开面板。"
+                },
                 auto_launch,
                 cx,
             ))
@@ -710,12 +730,23 @@ impl Settings {
 }
 
 fn is_executable(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    if cfg!(windows) {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    } else {
+        path.is_file()
+    }
 }
 
 pub(super) fn open_folder(cx: &mut App, path: &Path) {
-    let result = std::process::Command::new("explorer.exe").arg(path).spawn();
+    let cmd = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let result = std::process::Command::new(cmd).arg(path).spawn();
     if let Err(error) = result {
         toast::error(cx, format!("打开目录失败：{error}"));
     }
@@ -724,12 +755,20 @@ pub(super) fn open_folder(cx: &mut App, path: &Path) {
 async fn check_started(endpoint: clash::Endpoint) -> Result<(), String> {
     if backend::service_status().await?.state == CoreState::Running {
         return clash::configs(endpoint).await.map(|_| ()).map_err(|error| {
-            format!("核心服务已运行，但 Clash API 连接失败：{}", error.reason())
+            format!(
+                "{}，但 Clash API 连接失败：{}",
+                if cfg!(target_os = "macos") { "核心已运行" } else { "核心服务已运行" },
+                error.reason()
+            )
         });
     }
     let log = backend::service_error_log().await.unwrap_or_default();
     if log.trim().is_empty() {
-        Err("服务启动后异常退出，请检查配置文件。".to_string())
+        Err(if cfg!(target_os = "macos") {
+            "核心启动后异常退出，请检查配置文件。".to_string()
+        } else {
+            "服务启动后异常退出，请检查配置文件。".to_string()
+        })
     } else {
         Err(log)
     }

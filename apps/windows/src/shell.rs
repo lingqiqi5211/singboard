@@ -42,18 +42,23 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     use gpui::KeyBinding;
+    macro_rules! mod_key {
+        ($k:literal) => {
+            if cfg!(target_os = "macos") { concat!("cmd-", $k) } else { concat!("ctrl-", $k) }
+        };
+    }
     cx.bind_keys([
-        KeyBinding::new("ctrl-1", GoPage1, Some(CONTEXT)),
-        KeyBinding::new("ctrl-2", GoPage2, Some(CONTEXT)),
-        KeyBinding::new("ctrl-3", GoPage3, Some(CONTEXT)),
-        KeyBinding::new("ctrl-4", GoPage4, Some(CONTEXT)),
-        KeyBinding::new("ctrl-5", GoPage5, Some(CONTEXT)),
-        KeyBinding::new("ctrl-6", GoPage6, Some(CONTEXT)),
-        KeyBinding::new("ctrl-7", GoPage7, Some(CONTEXT)),
-        KeyBinding::new("ctrl-k", OpenPalette, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("1"), GoPage1, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("2"), GoPage2, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("3"), GoPage3, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("4"), GoPage4, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("5"), GoPage5, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("6"), GoPage6, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("7"), GoPage7, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("k"), OpenPalette, Some(CONTEXT)),
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
         // Pages with a search box handle this on their root element.
-        KeyBinding::new("ctrl-f", FocusSearch, Some(CONTEXT)),
+        KeyBinding::new(mod_key!("f"), FocusSearch, Some(CONTEXT)),
     ]);
 }
 
@@ -555,7 +560,7 @@ impl TitleBar {
                     .text_color(t.faint)
                     .child(if compact { "搜索" } else { "搜索页面、操作或节点" }),
             )
-            .child(ui::kbd("Ctrl K", cx))
+            .child(ui::kbd(if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl K" }, cx))
             .on_click(|_, window, cx| palette::open(window, cx))
     }
 
@@ -695,7 +700,8 @@ impl Render for TitleBar {
             .flex_row()
             .items_center()
             .size_full()
-            .pl(px(14.))
+            .pl(px(if cfg!(target_os = "macos") { 76. } else { 14. }))
+            .when(cfg!(target_os = "macos"), |d| d.pr(px(14.)))
             .gap(px(if narrow { 5. } else { 14. }))
             .child(
                 ui::row()
@@ -709,20 +715,22 @@ impl Render for TitleBar {
             .child(div().flex_1().min_w(px(90.)).flex().justify_center().child(self.search_box(compact, cx)))
             .child(self.speeds(cx))
             .child(self.endpoint(compact, cx))
-            .child(
-                ui::row()
-                    .h_full()
-                    .flex_none()
-                    .child(window_button("wc-min", "minus", WindowControlArea::Min, false, cx))
-                    .child(window_button(
-                        "wc-max",
-                        if maximized { "copy" } else { "square" },
-                        WindowControlArea::Max,
-                        false,
-                        cx,
-                    ))
-                    .child(window_button("wc-close", "x", WindowControlArea::Close, true, cx)),
-            )
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(
+                    ui::row()
+                        .h_full()
+                        .flex_none()
+                        .child(window_button("wc-min", "minus", WindowControlArea::Min, false, cx))
+                        .child(window_button(
+                            "wc-max",
+                            if maximized { "copy" } else { "square" },
+                            WindowControlArea::Max,
+                            false,
+                            cx,
+                        ))
+                        .child(window_button("wc-close", "x", WindowControlArea::Close, true, cx)),
+                )
+            })
     }
 }
 
@@ -902,9 +910,16 @@ impl Sidebar {
             None if running => "…".into(),
             None => "未运行".into(),
         };
-        let tip: SharedString = match &full {
-            Some(v) => format!("sing-box {} · 由 singboard 服务托管", v.trim_start_matches("sing-box").trim()).into(),
-            None => "sing-box 由 singboard 服务托管".into(),
+        let tip: SharedString = if cfg!(target_os = "macos") {
+            match &full {
+                Some(v) => format!("sing-box {} · 由 singboard 子进程托管", v.trim_start_matches("sing-box").trim()).into(),
+                None => "sing-box 由 singboard 子进程托管".into(),
+            }
+        } else {
+            match &full {
+                Some(v) => format!("sing-box {} · 由 singboard 服务托管", v.trim_start_matches("sing-box").trim()).into(),
+                None => "sing-box 由 singboard 服务托管".into(),
+            }
         };
         ui::row()
             .id("sb-core")
@@ -929,7 +944,7 @@ impl Sidebar {
                     .bg(with_alpha(t.accent, 0.10))
                     .text_color(t.accent)
                     .text_size(px(10.))
-                    .child("服务模式"),
+                    .child(if cfg!(target_os = "macos") { "子进程" } else { "服务模式" }),
             )
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
     }

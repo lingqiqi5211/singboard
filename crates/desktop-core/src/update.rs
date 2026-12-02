@@ -7,12 +7,15 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{ProgressEvent, ProgressSink};
 
-/// Windows core download/extract/swap. Android's counterpart stays in the Tauri crate.
+/// Platform core download/extract/swap. Android's counterpart stays in the Tauri crate.
 #[cfg(windows)]
 #[path = "update/windows.rs"]
 pub mod platform;
+#[cfg(target_os = "macos")]
+#[path = "update/macos.rs"]
+pub mod platform;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use platform::{perform_core_update, probe_asset_core_hash};
 
 /// 防止并发执行更新
@@ -310,6 +313,7 @@ pub async fn github_get_with_token(
 #[allow(dead_code)]
 pub enum TargetOs {
     Windows,
+    Darwin,
     Android,
 }
 
@@ -335,6 +339,10 @@ impl AssetTarget {
             (TargetOs::Windows, TargetArch::Arm64) => "windows-arm64",
             (TargetOs::Windows, TargetArch::Arm) => "windows-arm",
             (TargetOs::Windows, TargetArch::X86) => "windows-386",
+            (TargetOs::Darwin, TargetArch::Amd64) => "darwin-amd64",
+            (TargetOs::Darwin, TargetArch::Arm64) => "darwin-arm64",
+            (TargetOs::Darwin, TargetArch::Arm) => "darwin-arm",
+            (TargetOs::Darwin, TargetArch::X86) => "darwin-386",
             (TargetOs::Android, TargetArch::Arm64) => "android-arm64",
             (TargetOs::Android, TargetArch::Arm) => "android-arm",
             (TargetOs::Android, TargetArch::Amd64) => "android-amd64",
@@ -418,6 +426,16 @@ fn parse_asset_format(lower: &str, os: TargetOs) -> Option<(&str, u8)> {
                 Some((stem, 0))
             } else {
                 lower.strip_suffix(".exe").map(|stem| (stem, 1))
+            }
+        }
+        TargetOs::Darwin => {
+            if let Some(stem) = lower
+                .strip_suffix(".tar.gz")
+                .or_else(|| lower.strip_suffix(".tgz"))
+            {
+                Some((stem, 0))
+            } else {
+                lower.strip_suffix(".zip").map(|stem| (stem, 1))
             }
         }
         TargetOs::Android => lower
@@ -511,6 +529,35 @@ fn score_asset(name: &str, target: AssetTarget) -> Option<(u8, u8, u8, u8, usize
                 return None;
             }
             if tokens.contains(&"win32") && target.arch != TargetArch::X86 {
+                return None;
+            }
+        }
+        TargetOs::Darwin => {
+            if tokens.iter().any(|t| {
+                matches!(
+                    *t,
+                    "windows"
+                        | "win"
+                        | "win32"
+                        | "win64"
+                        | "linux"
+                        | "android"
+                        | "androideabi"
+                        | "freebsd"
+                        | "openbsd"
+                        | "netbsd"
+                        | "ios"
+                        | "illumos"
+                        | "solaris"
+                        | "openwrt"
+                )
+            }) {
+                return None;
+            }
+            if !tokens
+                .iter()
+                .any(|t| matches!(*t, "darwin" | "macos" | "osx"))
+            {
                 return None;
             }
         }
@@ -972,10 +1019,22 @@ pub fn open_release_page(url: &str) -> Result<(), String> {
         .map_err(|e| format!("无法打开浏览器: {e}"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn open_release_page(url: &str) -> Result<(), String> {
+    check_release_page_url(url)?;
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开浏览器: {e}"))
+}
+
 /// 当前平台的核心资产目标（系统 + CPU 架构）
 pub fn asset_target() -> Result<AssetTarget, String> {
     let os = if cfg!(windows) {
         TargetOs::Windows
+    } else if cfg!(target_os = "macos") {
+        TargetOs::Darwin
     } else if cfg!(target_os = "android") {
         TargetOs::Android
     } else {

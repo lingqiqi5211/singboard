@@ -21,7 +21,10 @@ use crate::{
 };
 
 /// Release `singboard-service.exe`, copied into OUT_DIR by `build.rs`.
+#[cfg(windows)]
 pub const EMBEDDED_HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/singboard.service"));
+#[cfg(not(windows))]
+pub const EMBEDDED_HELPER: &[u8] = &[];
 
 /// Latest download / install progress per channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -134,6 +137,7 @@ fn map_state(s: &str) -> CoreState {
     }
 }
 
+#[cfg(windows)]
 pub async fn service_status() -> Result<ServiceStatus, String> {
     let s = call(|c| async move { core::service::status(&c).await }).await?;
     Ok(ServiceStatus {
@@ -146,30 +150,75 @@ pub async fn service_status() -> Result<ServiceStatus, String> {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub async fn service_status() -> Result<ServiceStatus, String> {
+    let s = call(|c| async move { core::macos::status(&c).await }).await?;
+    Ok(ServiceStatus {
+        state: map_state(&s.state),
+        pid: s.pid,
+        uptime_seconds: s.uptime_seconds,
+        cpu_percent: None,
+        memory_bytes: None,
+        exit_code: core::macos::failed_exit_code(&s),
+    })
+}
+
 /// Last line of the service error log for a crashed core, or the exit code.
 pub async fn service_failure_detail(exit_code: u32) -> String {
-    call(move |c| async move { core::service::failure_detail(&c, exit_code).await }).await
+    #[cfg(windows)]
+    return call(move |c| async move { core::service::failure_detail(&c, exit_code).await }).await;
+    #[cfg(target_os = "macos")]
+    return call(move |c| async move { core::macos::failure_detail(&c, exit_code).await }).await;
 }
 
 /// Confirms the Clash API answers after a start; `Ok` carries the core version.
 pub async fn service_wait_api_ready(url: String, secret: String) -> Result<String, String> {
-    call(move |_| async move { core::service::wait_api_ready(&url, &secret).await }).await
+    #[cfg(windows)]
+    return call(move |_| async move { core::service::wait_api_ready(&url, &secret).await }).await;
+    #[cfg(target_os = "macos")]
+    return call(move |_| async move { core::macos::wait_api_ready(&url, &secret).await }).await;
 }
 
 pub async fn service_component_sync() -> Result<String, String> {
-    call(|c| async move { core::service::component_sync(&c).await }).await
+    #[cfg(windows)]
+    return call(|c| async move { core::service::component_sync(&c).await }).await;
+    #[cfg(target_os = "macos")]
+    return Ok(String::new());
 }
 
-pub async fn service_start() -> Result<(), String> {
-    call(|c| async move { core::service::start(&c).await }).await
+pub async fn service_start(singbox_path: String, working_dir: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = (singbox_path, working_dir);
+        call(|c| async move { core::service::start(&c).await }).await
+    }
+    #[cfg(target_os = "macos")]
+    call(move |c| async move {
+        let config_path = core::config::get_running_config_path(&c.data_dir).await?;
+        core::macos::start(&c, &singbox_path, &config_path, &working_dir).await
+    })
+    .await
 }
 
 pub async fn service_stop() -> Result<(), String> {
-    call(|c| async move { core::service::stop(&c).await }).await
+    #[cfg(windows)]
+    return call(|c| async move { core::service::stop(&c).await }).await;
+    #[cfg(target_os = "macos")]
+    return call(|c| async move { core::macos::stop(&c).await }).await;
 }
 
-pub async fn service_restart() -> Result<(), String> {
-    call(|c| async move { core::service::restart(&c).await }).await
+pub async fn service_restart(singbox_path: String, working_dir: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = (singbox_path, working_dir);
+        call(|c| async move { core::service::restart(&c).await }).await
+    }
+    #[cfg(target_os = "macos")]
+    call(move |c| async move {
+        let config_path = core::config::get_running_config_path(&c.data_dir).await?;
+        core::macos::restart(&c, &singbox_path, &config_path, &working_dir).await
+    })
+    .await
 }
 
 pub async fn service_install(
@@ -178,18 +227,30 @@ pub async fn service_install(
     working_dir: String,
     startup_delay_seconds: u32,
 ) -> Result<(), String> {
-    call(move |c| async move {
+    #[cfg(windows)]
+    return call(move |c| async move {
         core::service::install(&c, &singbox_path, &config_path, &working_dir, startup_delay_seconds).await
     })
-    .await
+    .await;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (singbox_path, config_path, working_dir, startup_delay_seconds);
+        Err("macOS 使用子进程模式，无需安装系统服务".into())
+    }
 }
 
 pub async fn service_uninstall() -> Result<(), String> {
-    call(|c| async move { core::service::uninstall(&c).await }).await
+    #[cfg(windows)]
+    return call(|c| async move { core::service::uninstall(&c).await }).await;
+    #[cfg(target_os = "macos")]
+    return Err("macOS 使用子进程模式，无需卸载系统服务".into());
 }
 
 pub async fn service_error_log() -> Result<String, String> {
-    call(|c| async move { core::service::error_log(&c).await }).await
+    #[cfg(windows)]
+    return call(|c| async move { core::service::error_log(&c).await }).await;
+    #[cfg(target_os = "macos")]
+    return call(|c| async move { core::macos::error_log(&c).await }).await;
 }
 
 // ---- config files ----

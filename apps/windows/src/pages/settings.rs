@@ -62,7 +62,11 @@ impl Section {
 
     fn description(self) -> &'static str {
         match self {
-            Self::Core => "管理 sing-box 核心路径、启动方式和 Windows 后台服务。",
+            Self::Core => if cfg!(target_os = "macos") {
+                "管理 sing-box 核心路径、启停状态与面板启动项。"
+            } else {
+                "管理 sing-box 核心路径、启动方式和 Windows 后台服务。"
+            },
             Self::Endpoints => "面板通过它读取连接、流量和日志。可以保存多个，比如本机和路由器。",
             Self::Network => "代理组可以单独覆盖测速地址。",
             Self::Dns => "使用系统或指定的 DNS 服务器查询记录，可选查 IP 归属地。",

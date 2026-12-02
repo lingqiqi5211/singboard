@@ -1,23 +1,33 @@
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::Duration;
 
 use serde::Serialize;
 
+#[cfg(windows)]
 use crate::update::platform::retry_io;
+#[cfg(windows)]
+use crate::update::digest_hash;
 use crate::update::{
-    GhAsset, GhRelease, UPDATE_LOCK, core_asset_hash, digest_hash, download_asset_from,
-    emit_progress, github_get_with_token, is_newer, panel_download_urls, verify_digest,
+    GhAsset, GhRelease, UPDATE_LOCK, core_asset_hash, download_asset_from, emit_progress,
+    github_get_with_token, is_newer, panel_download_urls, verify_digest,
 };
 use crate::{CoreContext, ProgressEvent};
 
 const DEFAULT_PANEL_REPO: &str = "lingqiqi5211/singboard";
 /// Windows panel release asset name.
+#[cfg(windows)]
 pub const PANEL_ASSET: &str = "singboard.exe";
+#[cfg(target_os = "macos")]
+pub const PANEL_ASSET: &str = "singboard-macos-arm64.dmg";
 const PROGRESS_EVENT: ProgressEvent = ProgressEvent::Panel;
 pub const APPLY_UPDATE_FLAG: &str = "--apply-update";
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// `owner/repo` hosting panel releases. `SINGBOARD_PANEL_UPDATE_REPO` is read
@@ -44,6 +54,60 @@ fn name_tokens(stem: &str) -> Vec<&str> {
 /// Exact names come first: our `singboard.exe`, then upstream-style
 /// `singboard-windows-x64.exe`; other `singboard*.exe` names are matched by
 /// their architecture tokens. Service / updater / installer exes never match.
+#[cfg(target_os = "macos")]
+fn panel_asset_rank(name: &str, arch: &str) -> Option<u8> {
+    if !valid_remote_name(name) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let exact: &[&str] = match arch {
+        "aarch64" => &[
+            "singboard-macos-arm64.dmg",
+            "singboard-macos-arm64.zip",
+            "singboard-darwin-arm64.dmg",
+            "singboard-darwin-arm64.zip",
+        ],
+        "x86_64" => &[
+            "singboard-macos-x64.dmg",
+            "singboard-macos-amd64.dmg",
+            "singboard-macos-x64.zip",
+            "singboard-darwin-amd64.dmg",
+        ],
+        _ => return None,
+    };
+    if let Some(rank) = exact.iter().position(|n| lower == *n) {
+        return Some(rank as u8);
+    }
+    let (stem, ext_rank) = if let Some(s) = lower.strip_suffix(".dmg") {
+        (s, 0u8)
+    } else if let Some(s) = lower.strip_suffix(".zip") {
+        (s, 1u8)
+    } else {
+        return None;
+    };
+    if !stem.starts_with("singboard") {
+        return None;
+    }
+    let tokens = name_tokens(stem);
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "service" | "updater" | "setup" | "installer"))
+    {
+        return None;
+    }
+    let has = |names: &[&str]| tokens.iter().any(|t| names.contains(t));
+    if !has(&["macos", "darwin", "osx"]) {
+        return None;
+    }
+    match arch {
+        "aarch64" if has(&["arm64", "aarch64"]) => Some(10 + ext_rank),
+        "x86_64" if stem.contains("x86_64") || has(&["x64", "amd64"]) => Some(10 + ext_rank),
+        _ if has(&["universal"]) => Some(15 + ext_rank),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 fn panel_asset_rank(name: &str, arch: &str) -> Option<u8> {
     if !valid_remote_name(name) {
         return None;
@@ -131,6 +195,7 @@ fn staging_dir() -> PathBuf {
     std::env::temp_dir().join("singboard-panel")
 }
 
+#[cfg(windows)]
 fn local_out_of_sync(asset_digest: &str) -> bool {
     let Some(expected) = digest_hash(asset_digest) else {
         return false;
@@ -142,6 +207,11 @@ fn local_out_of_sync(asset_digest: &str) -> bool {
         Ok(actual) => !actual.eq_ignore_ascii_case(expected),
         Err(_) => false,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn local_out_of_sync(_asset_digest: &str) -> bool {
+    false
 }
 
 async fn latest_panel_release(
@@ -158,7 +228,7 @@ async fn latest_panel_release(
 
 fn panel_asset(release: &GhRelease) -> Result<&GhAsset, String> {
     pick_panel_asset(&release.assets, std::env::consts::ARCH)
-        .ok_or_else(|| format!("{} 尚未发布适用于当前系统的面板 EXE", release.tag_name))
+        .ok_or_else(|| format!("{} 尚未发布适用于当前系统的面板安装包", release.tag_name))
 }
 
 /// Compares the latest `panel_repo` release with `current_version`; when they
@@ -228,7 +298,23 @@ pub async fn perform_panel_update(
         &asset_digest,
     )?;
 
-    let target = std::env::current_exe().map_err(|e| format!("获取面板路径失败: {}", e))?;
+    #[cfg(target_os = "macos")]
+    {
+        return perform_macos_panel_update(
+            ctx,
+            panel_repo,
+            trusted_asset,
+            &asset_url,
+            &asset_digest,
+            mirror,
+            github_token,
+        )
+        .await;
+    }
+
+    #[cfg(windows)]
+    {
+        let target = std::env::current_exe().map_err(|e| format!("获取面板路径失败: {}", e))?;
 
     let staging = staging_dir();
     let _ = std::fs::remove_dir_all(&staging);
@@ -285,10 +371,86 @@ pub async fn perform_panel_update(
         .spawn()
         .map_err(|e| cleanup(format!("启动更新程序失败: {}", e)))?;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn perform_macos_panel_update(
+    ctx: &CoreContext,
+    panel_repo: &str,
+    trusted_asset: &GhAsset,
+    asset_url: &str,
+    asset_digest: &str,
+    mirror: Option<String>,
+    github_token: Option<String>,
+) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "获取用户主目录失败".to_string())?;
+    let downloads = PathBuf::from(home).join("Downloads");
+    std::fs::create_dir_all(&downloads).map_err(|e| format!("创建下载目录失败: {e}"))?;
+    let file_name = if valid_remote_name(&trusted_asset.name) {
+        trusted_asset.name.as_str()
+    } else {
+        PANEL_ASSET
+    };
+    let staged = staging_dir();
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::create_dir_all(&staged).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let cleanup = |msg: String| {
+        let _ = std::fs::remove_dir_all(&staged);
+        msg
+    };
+
+    let staged_pkg = staged.join(file_name);
+    let token = github_token.as_deref();
+    let urls = panel_download_urls(
+        &mirror,
+        panel_repo,
+        asset_url,
+        Some(&trusted_asset.url),
+        crate::update::github_token(token).is_some(),
+    );
+    download_asset_from(
+        &*ctx.progress,
+        PROGRESS_EVENT,
+        &urls,
+        token,
+        trusted_asset.size,
+        &staged_pkg,
+    )
+    .await
+    .map_err(cleanup)?;
+
+    emit_progress(&*ctx.progress, PROGRESS_EVENT, "verify", 0, 0);
+    {
+        let staged_pkg = staged_pkg.clone();
+        let digest = asset_digest.to_string();
+        tokio::task::spawn_blocking(move || verify_digest(&staged_pkg, &digest, &mirror))
+            .await
+            .map_err(|e| format!("任务执行失败: {}", e))
+            .and_then(|r| r)
+            .map_err(cleanup)?;
+    }
+
+    let dest = downloads.join(file_name);
+    if std::fs::rename(&staged_pkg, &dest).is_err() {
+        std::fs::copy(&staged_pkg, &dest)
+            .map_err(|e| cleanup(format!("保存安装包失败: {e}")))?;
+        let _ = std::fs::remove_file(&staged_pkg);
+    }
+    let _ = std::fs::remove_dir_all(&staged);
+
+    std::process::Command::new("open")
+        .arg(&dest)
+        .spawn()
+        .map_err(|e| format!("安装包已保存至 {}，但打开失败: {e}", dest.display()))?;
     Ok(())
 }
 
+#[cfg(windows)]
 fn wait_for_pid_exit(pid: u32, timeout: Duration) {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
@@ -310,6 +472,7 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) {
     }
 }
 
+#[cfg(windows)]
 pub fn run_apply_update(
     target: &Path,
     pid: u32,
@@ -354,11 +517,13 @@ pub fn run_apply_update(
     result
 }
 
+#[cfg(windows)]
 fn overwrite_with_backup(source: &Path, target: &Path) -> std::io::Result<()> {
     let bytes = std::fs::read(source)?;
     overwrite_bytes_with_backup(&bytes, target)
 }
 
+#[cfg(windows)]
 pub fn overwrite_bytes_with_backup(bytes: &[u8], target: &Path) -> std::io::Result<()> {
     let bak_path = target.with_extension("exe.bak");
     let had_backup = target.is_file();
@@ -400,6 +565,7 @@ pub fn take_panel_update_error(data_dir: &Path) -> Option<String> {
     Some(error)
 }
 
+#[cfg(windows)]
 pub fn launch_panel(target: &Path) -> Result<(), String> {
     if singboard_service::ipc::is_elevated().map_err(|e| e.to_string())? {
         return launch_panel_from_desktop(target);
@@ -415,6 +581,7 @@ pub fn launch_panel(target: &Path) -> Result<(), String> {
 }
 
 // Also handles an upgrade launched by an older, always-elevated panel.
+#[cfg(windows)]
 fn launch_panel_from_desktop(target: &Path) -> Result<(), String> {
     use singboard_service::ipc::wide;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -495,8 +662,12 @@ fn launch_panel_from_desktop(target: &Path) -> Result<(), String> {
 pub fn cleanup_staging() {
     let staging = staging_dir();
     if staging.is_dir() {
+        #[cfg(windows)]
         let _ = retry_io(3, || std::fs::remove_dir_all(&staging));
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_dir_all(&staging);
     }
+    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
         let bak = exe.with_extension("exe.bak");
         if bak.is_file() {
@@ -517,6 +688,7 @@ mod tests {
         assert!(parts.next().is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn accepts_asset_from_configured_repo() {
         let url = format!(
@@ -527,6 +699,7 @@ mod tests {
         assert!(validate_panel_asset_url(default_panel_repo(), &url).is_ok());
     }
 
+    #[cfg(windows)]
     #[test]
     fn accepts_upstream_style_panel_asset_name() {
         let url = format!(
@@ -557,6 +730,7 @@ mod tests {
         pick_panel_asset(&assets(names), arch).map(|asset| asset.name.clone())
     }
 
+    #[cfg(windows)]
     #[test]
     fn panel_asset_matches_our_and_upstream_names() {
         let x64 = "x86_64";
@@ -613,6 +787,22 @@ mod tests {
         dir
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn panel_asset_matches_macos_names() {
+        let arm = "aarch64";
+        assert_eq!(
+            picked(&["singboard-macos-arm64.zip", "singboard-macos-arm64.dmg"], arm).as_deref(),
+            Some("singboard-macos-arm64.dmg")
+        );
+        assert_eq!(
+            picked(&["singboard-darwin-arm64.zip", "singboard-windows-arm64.exe"], arm).as_deref(),
+            Some("singboard-darwin-arm64.zip")
+        );
+        assert_eq!(picked(&["singboard-macos-x64.dmg"], arm), None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn overwrite_replaces_target_and_leaves_no_backup() {
         let dir = temp_case("overwrite-ok");
@@ -628,6 +818,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn overwrite_creates_target_when_missing() {
         let dir = temp_case("overwrite-fresh");
@@ -641,6 +832,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_overwrite_restores_original() {
         let dir = temp_case("overwrite-fail");

@@ -37,7 +37,7 @@ pub(super) fn open(window: &mut Window, cx: &mut App) {
             window,
             cx,
             config.working_dir.clone(),
-            "包含 sing-box.exe 的目录",
+            if cfg!(windows) { "包含 sing-box.exe 的目录" } else { "包含 sing-box 的目录" },
             false,
         ),
         url: input_state(window, cx, api.url.clone(), "http://127.0.0.1:9090", false),
@@ -133,7 +133,7 @@ impl Wizard {
                 let detected = backend::core::config::detect_runtime_files(Some(directory)).await?;
                 let executable = detected
                     .singbox_path
-                    .ok_or("目录及子目录中未找到 sing-box.exe")?;
+                    .ok_or(if cfg!(windows) { "目录及子目录中未找到 sing-box.exe" } else { "目录及子目录中未找到 sing-box" })?;
                 let profile = match detected.config_path {
                     Some(path) if first_profile => {
                         let copy = backend::core::config::copy_to_running_config(

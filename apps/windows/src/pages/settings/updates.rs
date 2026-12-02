@@ -40,10 +40,10 @@ impl CoreSource {
         let (repo, format) = match cfg.core_update_source {
             CoreUpdateSource::Official => ("SagerNet/sing-box", None),
             CoreUpdateSource::Ref1nd => ("reF1nd/sing-box-releases", None),
-            CoreUpdateSource::Lingqiqi => ("lingqiqi5211/sing-box-p", Some(CoreAssetFormat::Exe)),
+            CoreUpdateSource::Lingqiqi => ("lingqiqi5211/sing-box-p", cfg!(windows).then_some(CoreAssetFormat::Exe)),
             CoreUpdateSource::Custom => (cfg.core_update_custom_repo.trim(), None),
         };
-        let channel = if format == Some(CoreAssetFormat::Exe) {
+        let channel = if cfg.core_update_source == CoreUpdateSource::Lingqiqi || format == Some(CoreAssetFormat::Exe) {
             "latest"
         } else if cfg.core_update_channel == CoreUpdateChannel::Testing {
             "testing"
@@ -864,7 +864,11 @@ impl PanelUpdates {
         let confirmed = modal::confirm(
             cx,
             modal::ConfirmOpts::new("下载并安装面板更新？")
-                .message("下载和校验完成后，面板会退出并重新打开。")
+                .message(if cfg!(target_os = "macos") {
+                    "下载和校验完成后，将打开新版 .dmg 安装包。"
+                } else {
+                    "下载和校验完成后，面板会退出并重新打开。"
+                })
                 .detail("当前版本", release.current_version.clone(), true)
                 .detail("发布版本", release.latest_version.clone(), true)
                 .detail("下载大小", ui::fmt_bytes(release.asset_size as f64), true)
@@ -927,7 +931,16 @@ impl PanelUpdates {
             .await;
             drop(progress);
             let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => cx.quit(),
+                Ok(()) => {
+                    if cfg!(target_os = "macos") {
+                        this.updating = false;
+                        this.progress = None;
+                        toast::info(cx, "已打开新版安装包，请拖入「应用程序」替换");
+                        cx.notify();
+                    } else {
+                        cx.quit();
+                    }
+                }
                 Err(error) => {
                     this.updating = false;
                     this.progress = None;

@@ -1,20 +1,43 @@
+#[cfg(not(target_os = "android"))]
+pub fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件 {} 失败: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件 {} 失败: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 pub async fn get_file_hash(path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let path = std::path::Path::new(&path);
-        #[cfg(windows)]
-        return crate::service::helper::sha256_file(path);
-        #[cfg(not(windows))]
+        #[cfg(not(target_os = "android"))]
+        return sha256_file(path);
+        #[cfg(target_os = "android")]
         return crate::root::fs::sha256(path);
     })
     .await
     .map_err(|e| format!("任务执行失败: {}", e))?
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "android"))]
 pub async fn get_singbox_version(singbox_path: String) -> Result<String, String> {
-    let output = tokio::process::Command::new(&singbox_path)
-        .args(["version"])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW (Windows-only function)
+    let mut cmd = tokio::process::Command::new(&singbox_path);
+    cmd.args(["version"]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW (Windows-only function)
+    let output = cmd
         .output()
         .await
         .map_err(|e| format!("Failed to run sing-box version: {}", e))?;
@@ -27,7 +50,7 @@ pub async fn get_singbox_version(singbox_path: String) -> Result<String, String>
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
 pub async fn get_singbox_version(singbox_path: String) -> Result<String, String> {
     use crate::root::{self, quote};
 

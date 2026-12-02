@@ -502,40 +502,42 @@ impl Settings {
                         cx,
                     )),
             )
-            .child(setting(
-                "毛玻璃窗口",
-                if crate::native::supports_mica() {
-                    "模糊透出窗口后方的桌面与窗口，需要 Windows 11。启用壁纸时优先显示壁纸。"
-                } else {
-                    "需要 Windows 11，当前系统不支持。"
-                },
-                ui::switch(
-                    "appearance-mica",
-                    appearance.mica,
-                    |v, _, cx| appearance_update(cx, |a| a.mica = v),
-                    cx,
-                ),
-                cx,
-            ))
-            .child(
-                line(cx)
-                    .flex_wrap()
-                    .child(copy_block(
-                        "毛玻璃色调",
-                        Some("数值越大，背景越不透明。".into()),
+            .when(cfg!(windows), |d| {
+                d.child(setting(
+                    "毛玻璃窗口",
+                    if crate::native::supports_mica() {
+                        "模糊透出窗口后方的桌面与窗口，需要 Windows 11。启用壁纸时优先显示壁纸。"
+                    } else {
+                        "需要 Windows 11，当前系统不支持。"
+                    },
+                    ui::switch(
+                        "appearance-mica",
+                        appearance.mica,
+                        |v, _, cx| appearance_update(cx, |a| a.mica = v),
                         cx,
-                    ))
-                    .child(
-                        appearance_slider(
-                            "色调",
-                            "%",
-                            &self.appearance.tint,
-                            !appearance.mica || wall_on || !crate::native::supports_mica(),
-                            cx,
-                        )
-                        .w(px(220.)),
                     ),
-            )
+                    cx,
+                ))
+                .child(
+                    line(cx)
+                        .flex_wrap()
+                        .child(copy_block(
+                            "毛玻璃色调",
+                            Some("数值越大，背景越不透明。".into()),
+                            cx,
+                        ))
+                        .child(
+                            appearance_slider(
+                                "色调",
+                                "%",
+                                &self.appearance.tint,
+                                !appearance.mica || wall_on || !crate::native::supports_mica(),
+                                cx,
+                            )
+                            .w(px(220.)),
+                        ),
+                )
+            })
     }
 }
 

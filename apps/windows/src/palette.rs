@@ -136,10 +136,11 @@ pub fn toggle(window: &mut Window, cx: &mut App) {
 
 fn builtin_items(cx: &App) -> Vec<Item> {
     let mut v = vec![];
+    let mod_key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
     for (i, p) in Page::ALL.iter().copied().enumerate() {
         v.push(
             Item::new("页面", p.label(), p.icon(), move |_, cx| nav::go(cx, p))
-                .hint(format!("Ctrl {}", i + 1))
+                .hint(format!("{mod_key} {}", i + 1))
                 .keywords(p.path()),
         );
     }
