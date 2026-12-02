@@ -1,4 +1,6 @@
-//! macOS direct child-process lifecycle & Clash API probe for `sing-box`.
+//! macOS process lifecycle and Clash API probe for `sing-box`.
+
+mod launchd;
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,7 @@ struct ManagedChild {
     child: Option<Child>,
 }
 
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 static STATE: Mutex<Option<ManagedChild>> = Mutex::new(None);
 static LAST_EXIT_CODE: Mutex<Option<u32>> = Mutex::new(None);
 
@@ -57,6 +60,10 @@ fn runtime_file(data_dir: &Path) -> PathBuf {
     data_dir.join("core-runtime.json")
 }
 
+fn launchd_runtime_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("launchd-runtime.json")
+}
+
 fn logs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("logs")
 }
@@ -69,10 +76,17 @@ fn stderr_log_path(data_dir: &Path) -> PathBuf {
     logs_dir(data_dir).join("sing-box-error.log")
 }
 
-fn save_runtime(data_dir: &Path, entry: &PersistedRuntime) {
-    let _ = std::fs::create_dir_all(data_dir);
+fn log_paths(data_dir: &Path) -> [PathBuf; 2] {
+    if launchd_runtime_file(data_dir).is_file() && launchd::stderr_path().is_file() {
+        [launchd::stdout_path(), launchd::stderr_path()]
+    } else {
+        [stdout_log_path(data_dir), stderr_log_path(data_dir)]
+    }
+}
+
+fn save_runtime(path: &Path, entry: &PersistedRuntime) {
     if let Ok(json) = serde_json::to_string_pretty(entry) {
-        let _ = std::fs::write(runtime_file(data_dir), json);
+        let _ = std::fs::write(path, json);
     }
 }
 
@@ -80,8 +94,8 @@ fn clear_runtime(data_dir: &Path) {
     let _ = std::fs::remove_file(runtime_file(data_dir));
 }
 
-fn load_runtime(data_dir: &Path) -> Option<PersistedRuntime> {
-    let text = std::fs::read_to_string(runtime_file(data_dir)).ok()?;
+fn load_runtime(path: &Path) -> Option<PersistedRuntime> {
+    let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -139,24 +153,23 @@ pub async fn failure_detail(ctx: &CoreContext, exit_code: u32) -> String {
 }
 
 pub async fn error_log(ctx: &CoreContext) -> Result<String, String> {
-    let path = stderr_log_path(&ctx.data_dir);
+    let [_, path] = log_paths(&ctx.data_dir);
     tokio::task::spawn_blocking(move || Ok(read_tail(&path, 64 * 1024)))
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub async fn runtime_log(ctx: &CoreContext) -> Result<String, String> {
-    let path = stdout_log_path(&ctx.data_dir);
+    let [path, _] = log_paths(&ctx.data_dir);
     tokio::task::spawn_blocking(move || Ok(read_tail(&path, 64 * 1024)))
         .await
         .map_err(|e| e.to_string())?
 }
 
 pub async fn clear_logs(ctx: &CoreContext) -> Result<(), String> {
-    let err = stderr_log_path(&ctx.data_dir);
-    let out = stdout_log_path(&ctx.data_dir);
+    let paths = log_paths(&ctx.data_dir);
     tokio::task::spawn_blocking(move || {
-        for path in [err, out] {
+        for path in paths {
             if path.exists() {
                 std::fs::write(&path, b"").map_err(|e| format!("清空日志失败: {e}"))?;
             }
@@ -169,9 +182,35 @@ pub async fn clear_logs(ctx: &CoreContext) -> Result<(), String> {
 
 pub async fn status(ctx: &CoreContext) -> Result<ServiceStatus, String> {
     let data_dir = ctx.data_dir.clone();
-    tokio::task::spawn_blocking(move || query_status_blocking(&data_dir))
-        .await
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        if let Some(job) = launchd::status()? {
+            let entry = load_runtime(&launchd_runtime_file(&data_dir));
+            return Ok(ServiceStatus {
+                installed: true,
+                state: if job.pid.is_some() {
+                    "running"
+                } else {
+                    "stopped"
+                }
+                .into(),
+                pid: job.pid,
+                uptime_seconds: job.pid.and_then(|_| {
+                    entry
+                        .as_ref()
+                        .map(|entry| now_unix().saturating_sub(entry.started_at_unix))
+                }),
+                exit_code: if job.pid.is_some() { 0 } else { job.exit_code },
+                singbox_path: entry
+                    .as_ref()
+                    .map(|entry| entry.singbox_path.clone())
+                    .unwrap_or_default(),
+                config_path: entry.map(|entry| entry.config_path).unwrap_or_default(),
+            });
+        }
+        Ok(query_status_blocking(&data_dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn query_status_blocking(data_dir: &Path) -> ServiceStatus {
@@ -207,7 +246,7 @@ fn query_status_blocking(data_dir: &Path) -> ServiceStatus {
         }
         *guard = None;
         clear_runtime(data_dir);
-    } else if let Some(persisted) = load_runtime(data_dir) {
+    } else if let Some(persisted) = load_runtime(&runtime_file(data_dir)) {
         if is_pid_singbox(persisted.pid) {
             let pid = persisted.pid;
             let started = persisted.started_at_unix;
@@ -244,7 +283,11 @@ fn query_status_blocking(data_dir: &Path) -> ServiceStatus {
     }
 }
 
-fn resolve_working_dir(working_dir: &str, config_path: &Path, fallback: &Path) -> Result<PathBuf, String> {
+fn resolve_working_dir(
+    working_dir: &str,
+    config_path: &Path,
+    fallback: &Path,
+) -> Result<PathBuf, String> {
     let trimmed = working_dir.trim();
     if !trimmed.is_empty() {
         let dir = PathBuf::from(trimmed);
@@ -271,7 +314,7 @@ pub async fn start(
     let config_path = config_path.trim().to_string();
     let working_dir = working_dir.trim().to_string();
     tokio::task::spawn_blocking(move || {
-        stop_blocking(&data_dir)?;
+        let _guard = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         start_blocking(&data_dir, &singbox_path, &config_path, &working_dir)
     })
     .await
@@ -280,9 +323,13 @@ pub async fn start(
 
 pub async fn stop(ctx: &CoreContext) -> Result<(), String> {
     let data_dir = ctx.data_dir.clone();
-    tokio::task::spawn_blocking(move || stop_blocking(&data_dir))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let _guard = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        launchd::stop()?;
+        stop_child(&data_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub async fn restart(
@@ -317,6 +364,26 @@ fn start_blocking(
         return Err(format!("配置文件不是文件: {}", config.display()));
     }
     let cwd = resolve_working_dir(working_dir, &config, data_dir)?;
+    let text = std::fs::read_to_string(&config).map_err(|e| format!("读取配置失败: {e}"))?;
+    let options = crate::ruleset::parse_jsonc(&text)?;
+    let has_tun = options["inbounds"].as_array().is_some_and(|inbounds| {
+        inbounds
+            .iter()
+            .any(|inbound| inbound["type"].as_str() == Some("tun"))
+    });
+    if has_tun && unsafe { libc::geteuid() } != 0 {
+        let cwd = std::fs::canonicalize(&cwd).map_err(|e| format!("工作目录无效: {e}"))?;
+        stop_child(data_dir)?;
+        return start_launchd(data_dir, &core, &config, &cwd);
+    }
+
+    launchd::stop()?;
+    stop_child(data_dir)?;
+    match std::fs::remove_file(launchd_runtime_file(data_dir)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("清理核心运行记录失败: {e}")),
+    }
 
     let logs = logs_dir(data_dir);
     std::fs::create_dir_all(&logs).map_err(|e| format!("创建日志目录失败: {e}"))?;
@@ -366,7 +433,7 @@ fn start_blocking(
     let core_str = core.to_string_lossy().into_owned();
     let cfg_str = config.to_string_lossy().into_owned();
     save_runtime(
-        data_dir,
+        &runtime_file(data_dir),
         &PersistedRuntime {
             pid,
             started_at_unix,
@@ -384,10 +451,44 @@ fn start_blocking(
     Ok(())
 }
 
-fn stop_blocking(data_dir: &Path) -> Result<(), String> {
+fn start_launchd(data_dir: &Path, core: &Path, config: &Path, cwd: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("创建面板数据目录失败: {e}"))?;
+    launchd::start(core, config, cwd)?;
+    save_runtime(
+        &launchd_runtime_file(data_dir),
+        &PersistedRuntime {
+            pid: 0,
+            started_at_unix: now_unix(),
+            singbox_path: core.to_string_lossy().into_owned(),
+            config_path: config.to_string_lossy().into_owned(),
+        },
+    );
+
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(200));
+        if let Some(job) = launchd::status()? {
+            if job.pid.is_some() {
+                return Ok(());
+            }
+            if job.exit_code != 0 {
+                break;
+            }
+        }
+    }
+    let log = read_tail(&launchd::stderr_path(), 8192);
+    let detail = log
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .map(str::trim);
+    Err(detail
+        .unwrap_or("macOS 未能启动 sing-box，请检查运行日志")
+        .to_owned())
+}
+
+fn stop_child(data_dir: &Path) -> Result<(), String> {
     let mut existing = STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
     if existing.is_none() {
-        if let Some(persisted) = load_runtime(data_dir) {
+        if let Some(persisted) = load_runtime(&runtime_file(data_dir)) {
             if is_pid_singbox(persisted.pid) {
                 existing = Some(ManagedChild {
                     pid: persisted.pid,
@@ -476,8 +577,8 @@ async fn probe_api_version(
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
         .ok_or_else(|| API_URL_INVALID.to_string())?;
-    let url = reqwest::Url::parse(&format!("{base}/version"))
-        .map_err(|_| API_URL_INVALID.to_string())?;
+    let url =
+        reqwest::Url::parse(&format!("{base}/version")).map_err(|_| API_URL_INVALID.to_string())?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(timeout)
