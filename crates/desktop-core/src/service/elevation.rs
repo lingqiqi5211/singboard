@@ -34,6 +34,10 @@ pub enum Operation {
         working_dir: PathBuf,
         delay: u32,
     },
+    UseConfig {
+        service: String,
+        config: PathBuf,
+    },
     Uninstall {
         service: String,
     },
@@ -43,12 +47,10 @@ pub enum Operation {
     Migrate {
         service: String,
     },
-    CreateTask {
+    SetAutostart {
         service: String,
+        enabled: bool,
         delay: u32,
-    },
-    DeleteTask {
-        service: String,
     },
     UpdateCore {
         service: String,
@@ -296,8 +298,11 @@ fn validate(request: &Request) -> Result<(), String> {
         | Operation::Uninstall { service }
         | Operation::Sync { service }
         | Operation::Migrate { service }
-        | Operation::CreateTask { service, .. }
-        | Operation::DeleteTask { service } => Some(service),
+        | Operation::SetAutostart { service, .. } => Some(service),
+        Operation::UseConfig { service, config } => {
+            absolute(config)?;
+            Some(service)
+        }
         Operation::Install {
             service,
             core,
@@ -367,7 +372,11 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
         Operation::Start { service } => {
             super::component::start_with_snapshot(&data_dir, &service, &user_sid, false, helper_exe)?
         }
-        Operation::Stop { service } => scm::stop_service(&service)?,
+        Operation::Stop { service } => {
+            if !super::component::stop_core_via_daemon(&service)? {
+                scm::stop_service(&service)?;
+            }
+        }
         Operation::Restart { service } => {
             super::component::start_with_snapshot(&data_dir, &service, &user_sid, true, helper_exe)?
         }
@@ -383,12 +392,28 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
                     super::component::migrate(&data_dir, &old_name, &user_sid, helper_exe)?;
                 }
             }
-            let snapshot = runtime::capture(&core, &config, &working_dir.to_string_lossy())?;
-            super::component::configure(&service, &snapshot, &user_sid, false, helper_exe)?;
-            scm::create_startup_task(&service, delay, &user_sid)?;
+            let plan = runtime::SnapshotPlan::capture(&core, &config, &working_dir.to_string_lossy())?;
+            super::component::configure(
+                &service,
+                &plan,
+                &user_sid,
+                false,
+                Some(singboard_service::params::AutostartConfig {
+                    enabled: true,
+                    delay_seconds: delay,
+                }),
+                helper_exe,
+            )?;
+        }
+        Operation::UseConfig { service, config } => {
+            if service != super::SERVICE_NAME {
+                return Err("请先同步旧版服务组件".into());
+            }
+            let current = runtime::Snapshot::read(&service)?;
+            let plan = current.plan_refresh_with_config(&config)?;
+            super::component::configure(&service, &plan, &user_sid, false, None, helper_exe)?;
         }
         Operation::Uninstall { service } => {
-            let snapshot = runtime::Snapshot::read(&service).ok();
             scm::delete_startup_task(&service)?;
             scm::uninstall_service(&service)?;
             let protected = super::protected::Directory::open(false).ok();
@@ -406,18 +431,12 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            if let Some(snapshot) = snapshot {
-                let replacement = runtime::Snapshot {
-                    core: std::path::PathBuf::new(),
-                    ..snapshot.clone()
-                };
-                snapshot.discard_replaced_by(&replacement);
-            }
+            runtime::remove_all_runtimes();
             super::component::cleanup_legacy_files(&data_dir)?;
         }
         Operation::Sync { service } => {
-            let snapshot = runtime::Snapshot::read(&service)?.refresh_config()?;
-            super::component::configure(&service, &snapshot, &user_sid, false, helper_exe)?;
+            let plan = runtime::Snapshot::read(&service)?.plan_refresh_config()?;
+            super::component::configure(&service, &plan, &user_sid, false, None, helper_exe)?;
             super::component::cleanup_legacy_files(&data_dir)?;
             return Ok(Value::String("updated".into()));
         }
@@ -425,10 +444,15 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
             super::component::migrate(&data_dir, &service, &user_sid, helper_exe)?;
             return Ok(Value::String("migrated".into()));
         }
-        Operation::CreateTask { service, delay } => {
-            scm::create_startup_task(&service, delay, &user_sid)?
+        Operation::SetAutostart {
+            service,
+            enabled,
+            delay,
+        } => {
+            singboard_service::params::write_autostart_config(&service, enabled, delay)?;
+            let _ = scm::delete_startup_task(&service);
+            let _ = super::component::set_autostart_via_daemon(&service, enabled, delay);
         }
-        Operation::DeleteTask { service } => scm::delete_startup_task(&service)?,
         Operation::UpdateCore {
             service,
             staging,

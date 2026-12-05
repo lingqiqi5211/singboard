@@ -30,6 +30,8 @@ pub(super) struct ServiceSettings {
     pub(super) version_path: Option<String>,
     auto_launch: Option<bool>,
     auto_launch_busy: bool,
+    service_autostart: Option<bool>,
+    service_autostart_busy: bool,
     operation: Option<&'static str>,
     action_error: Option<String>,
     picking: bool,
@@ -65,6 +67,8 @@ impl ServiceSettings {
             version_path: None,
             auto_launch: None,
             auto_launch_busy: false,
+            service_autostart: None,
+            service_autostart_busy: false,
             operation: None,
             action_error: None,
             picking: false,
@@ -204,6 +208,78 @@ impl Settings {
         .detach();
     }
 
+    pub(super) fn load_service_autostart(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let enabled = backend::service_autostart_enabled().await;
+            let _ = this.update(cx, |this, cx| {
+                this.service.service_autostart = Some(enabled);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(windows)]
+    fn set_service_autostart(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.service.service_autostart_busy || self.service.operation.is_some() {
+            return;
+        }
+        let draft = text(&self.service.delay, cx);
+        let fallback_delay = appcfg::with(cx, |cfg| cfg.startup_delay_seconds);
+        let seconds = match draft.trim().parse::<u32>() {
+            Ok(value) if value <= 3600 && draft.trim().bytes().all(|b| b.is_ascii_digit()) => value,
+            _ if enabled => {
+                toast::error(cx, "请填写 0–3600 之间的整数秒数");
+                return;
+            }
+            _ => fallback_delay,
+        };
+        self.service.service_autostart_busy = true;
+        self.service.action_error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend::service_set_autostart(enabled, seconds).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.service.service_autostart_busy = false;
+                match result {
+                    Ok(()) => {
+                        this.service.service_autostart = Some(enabled);
+                        if enabled {
+                            appcfg::update(cx, |cfg| cfg.startup_delay_seconds = seconds);
+                            set_text(&this.service.delay, seconds.to_string(), window, cx);
+                        }
+                        toast::info(
+                            cx,
+                            if enabled {
+                                "已开启服务开机自启"
+                            } else {
+                                "已关闭服务开机自启"
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        this.load_service_autostart(cx);
+                        error_message(cx, "修改服务开机自启失败", &error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(windows))]
+    fn set_service_autostart(
+        &mut self,
+        _enabled: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
     fn select_service_path(
         &mut self,
         directories: bool,
@@ -275,7 +351,7 @@ impl Settings {
 
     #[cfg(windows)]
     fn apply_delay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.service.operation.is_some() {
+        if self.service.operation.is_some() || self.service.service_autostart_busy {
             return;
         }
         let draft = text(&self.service.delay, cx);
@@ -286,17 +362,19 @@ impl Settings {
                 return;
             }
         };
+        let installed =
+            !matches!(service::status(cx).state, CoreState::NotInstalled | CoreState::Unknown);
         self.service.operation = Some("正在应用启动延迟");
         self.service.action_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = backend::call(move |core| async move {
-                let exists = backend::core::service::startup_task_exists(&core).await;
-                if exists {
-                    backend::core::service::create_startup_task(&core, seconds).await?;
+            let result = async {
+                if installed {
+                    let enabled = backend::service_autostart_enabled().await;
+                    backend::service_set_autostart(enabled, seconds).await?;
                 }
-                Ok::<_, String>(exists)
-            })
+                Ok::<_, String>(installed)
+            }
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.service.operation = None;
@@ -307,13 +385,13 @@ impl Settings {
                         toast::info(
                             cx,
                             if applied {
-                                format!("下次登录 {seconds} 秒后启动核心")
+                                format!("已更新网络就绪后额外延迟为 {seconds} 秒")
                             } else {
                                 format!("已保存 {seconds} 秒，安装服务时写入")
                             },
                         );
                     }
-                    Err(error) => error_message(cx, "修改开机任务失败", &error),
+                    Err(error) => error_message(cx, "修改启动延迟失败", &error),
                 }
                 cx.notify();
             });
@@ -391,7 +469,12 @@ impl Settings {
                 this.service.operation = None;
                 service::entity(cx).update(cx, |service, cx| service.refresh(cx));
                 match result {
-                    Ok(()) => toast::info(cx, format!("{}成功", action.label())),
+                    Ok(()) => {
+                        if matches!(action, Action::Install | Action::Uninstall) {
+                            this.load_service_autostart(cx);
+                        }
+                        toast::info(cx, format!("{}成功", action.label()));
+                    }
                     Err(error) => {
                         if !clash::is_elevation_cancelled(&error) {
                             this.service.action_error = Some(error.clone());
@@ -668,20 +751,58 @@ impl Settings {
                     ),
             )
             .when(cfg!(windows), |d| {
+                let autostart = installed && self.service.service_autostart.unwrap_or(false);
+                let toggle_busy = busy || self.service.service_autostart_busy;
+                let autostart_desc = if !installed {
+                    "安装 Windows 服务后可开启开机自启。"
+                } else if self.service.service_autostart_busy {
+                    "正在更新服务开机自启配置…"
+                } else if autostart {
+                    "已启用，开机网络就绪后由常驻守护服务自动启动核心。"
+                } else {
+                    "未启用，开机后守护服务保持待机，不会自动启动核心。"
+                };
+                let service_autostart_control = if !installed {
+                    description_text("未安装", cx).into_any_element()
+                } else if self.service.service_autostart_busy {
+                    description_text("正在保存…", cx).into_any_element()
+                } else if let Some(enabled) = self.service.service_autostart {
+                    let entity = cx.entity();
+                    ui::switch(
+                        "service-autostart",
+                        enabled,
+                        move |next, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.set_service_autostart(next, window, cx)
+                            });
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    description_text("读取中…", cx).into_any_element()
+                };
                 d.child(setting(
-                    "启动延迟",
-                    "登录后等待网络就绪再启动内核，修改后在下次登录生效。",
+                    "服务开机自启",
+                    autostart_desc,
+                    service_autostart_control,
+                    cx,
+                ))
+                .child(setting(
+                    "网络就绪后额外延迟",
+                    "开机检测到默认网络路由后额外等待的时间，0 表示就绪即启动。",
                     ui::row()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().w(px(64.)).child(input(&self.service.delay, busy)))
+                        .child(div().w(px(64.)).child(input(&self.service.delay, toggle_busy)))
                         .child(description_text("秒", cx))
                         .child(
                             ui::btn("apply-delay")
                                 .label("应用")
                                 .disabled(
-                                    busy || text(&self.service.delay, cx).trim()
-                                        == cfg.startup_delay_seconds.to_string(),
+                                    toggle_busy
+                                        || text(&self.service.delay, cx).trim()
+                                            == cfg.startup_delay_seconds.to_string(),
                                 )
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.apply_delay(window, cx)),

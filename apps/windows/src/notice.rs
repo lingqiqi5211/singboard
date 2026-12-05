@@ -6,7 +6,7 @@ use gpui::{App, IntoElement, ParentElement, prelude::FluentBuilder};
 use crate::{
     state::{
         nav::{self, Page},
-        service::{self, CoreState},
+        service::{self, Busy, CoreState},
     },
     ui,
 };
@@ -16,20 +16,20 @@ use crate::{
 pub fn service_notice(id: &'static str, what: &str, state: CoreState, cx: &App) -> impl IntoElement {
     let service = service::entity(cx).read(cx);
     let failure = service.failure.as_ref().map(|(_, detail)| detail.clone());
-    let busy = service.busy.is_some();
-    let (title, detail, action): (&str, String, Option<bool>) = match state {
-        CoreState::Stopped if failure.is_some() => (
-            "sing-box 异常退出",
-            format!("{}\n修复后重新启动即可查看{what}。", failure.unwrap_or_default()),
-            Some(true),
+    let busy_state = service.busy;
+    let busy = busy_state.is_some();
+    let (title, detail, action): (&str, String, Option<bool>) = match (busy_state, state) {
+        (Some(Busy::Restarting), _) => (
+            "正在重启 sing-box…",
+            format!("核心启动后会自动显示{what}。"),
+            None,
         ),
-        CoreState::Stopped => (
-            if cfg!(target_os = "macos") { "sing-box 核心已停止" } else { "sing-box 服务已停止" },
-            format!("{}后即可查看{what}。", if cfg!(target_os = "macos") { "启动核心" } else { "启动服务" }),
-            Some(true),
+        (Some(Busy::Starting), _) | (_, CoreState::Starting) => (
+            "正在启动 sing-box…",
+            format!("核心启动后会自动显示{what}。"),
+            None,
         ),
-        CoreState::Starting => ("正在启动 sing-box…", format!("核心启动后会自动显示{what}。"), None),
-        CoreState::Stopping => (
+        (Some(Busy::Stopping), _) | (_, CoreState::Stopping) => (
             "正在停止 sing-box…",
             if cfg!(target_os = "macos") {
                 "核心停止后可以在这里重新启动。".into()
@@ -38,7 +38,17 @@ pub fn service_notice(id: &'static str, what: &str, state: CoreState, cx: &App) 
             },
             None,
         ),
-        CoreState::NotInstalled => (
+        (_, CoreState::Stopped) if failure.is_some() => (
+            "sing-box 启动失败",
+            format!("{}\n修复后重新启动即可查看{what}。", failure.unwrap_or_default()),
+            Some(true),
+        ),
+        (_, CoreState::Stopped) => (
+            if cfg!(target_os = "macos") { "sing-box 核心已停止" } else { "sing-box 服务已停止" },
+            format!("{}后即可查看{what}。", if cfg!(target_os = "macos") { "启动核心" } else { "启动服务" }),
+            Some(true),
+        ),
+        (_, CoreState::NotInstalled) => (
             "尚未安装 singboard 服务",
             "在设置中安装服务后，即可启动 sing-box。".into(),
             Some(false),

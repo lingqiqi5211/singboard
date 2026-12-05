@@ -259,7 +259,7 @@ pub fn normalize(raw: &Value) -> AppConfig {
         .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())))
         .filter(|x| x.is_finite())
         .map(|x| x.round().clamp(0., 3600.) as u32)
-        .unwrap_or(30);
+        .unwrap_or(5);
 
     let mut profiles: Vec<ConfigProfile> = raw
         .get("configProfiles")
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(c.clash_apis.len(), 1);
         assert_eq!(c.clash_apis[0].name, "默认 API");
         assert_eq!(c.clash_apis[0].url, DEFAULT_API_URL);
-        assert_eq!(c.startup_delay_seconds, 30);
+        assert_eq!(c.startup_delay_seconds, 5);
         assert!(c.panel_auto_check_update);
         assert_eq!(c.active_clash_api_id, c.clash_apis[0].id);
     }

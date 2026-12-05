@@ -245,6 +245,7 @@ impl Settings {
         };
         settings.refresh_version(cx);
         settings.load_auto_launch(cx);
+        settings.load_service_autostart(cx);
         settings.probe_active_endpoint(cx);
         settings
     }
@@ -254,6 +255,9 @@ impl Settings {
             let index = |s: Section| Section::ALL.iter().position(|x| *x == s).unwrap_or(0);
             self.enter_dy = crate::motion::list_dir(index(self.section), index(section), 12.);
             self.section = section;
+            if section == Section::Core {
+                self.load_service_autostart(cx);
+            }
             self.scroll.reset();
             cx.notify();
         }

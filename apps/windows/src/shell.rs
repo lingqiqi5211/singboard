@@ -1,7 +1,7 @@
 //! Main window shell: full-window wallpaper / Mica backdrop, custom titlebar,
 //! sidebar, cached page host and the global overlays (toasts, modals, palette).
 
-use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     AnyView, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -193,6 +193,17 @@ pub fn core_version(cx: &mut App) -> Entity<Option<String>> {
     let e = cx.new(|_| None);
     cx.set_global(CoreVersion(e.clone()));
     e
+}
+
+/// Update the cached running core version (e.g. from `confirm_api_ready` after start/restart).
+pub fn set_core_version(version: String, cx: &mut App) {
+    let store = core_version(cx);
+    store.update(cx, |s, cx| {
+        if s.as_deref() != Some(version.as_str()) {
+            *s = Some(version);
+            cx.notify();
+        }
+    });
 }
 
 /// "sing-box 1.14.3-88ab12c" → "1.14.3"; pre-release tags stay ("1.13.0-beta.4").
@@ -756,8 +767,17 @@ impl Sidebar {
             cx.observe(&configops::entity(cx), |_, _, cx| cx.notify()),
             cx.observe(&version, |_, _, cx| cx.notify()),
             cx.subscribe(&lifecycle::entity(cx), |this, _, ev: &CoreEvent, cx| match ev {
-                CoreEvent::Up { .. } | CoreEvent::Restarted | CoreEvent::EndpointChanged { .. } => {
-                    this.fetch_version(cx)
+                CoreEvent::Up { .. } | CoreEvent::Restarted => this.fetch_version(cx),
+                CoreEvent::EndpointChanged { .. } => {
+                    this.version.update(cx, |v, cx| {
+                        *v = None;
+                        cx.notify();
+                    });
+                    if lifecycle::core_running(cx) {
+                        this.fetch_version(cx);
+                    } else {
+                        this.version_task = None;
+                    }
                 }
                 CoreEvent::Down { .. } => {
                     this.version_task = None;
@@ -766,7 +786,12 @@ impl Sidebar {
                         cx.notify();
                     });
                 }
-                CoreEvent::Visibility(_) => {}
+                CoreEvent::Visibility(true) => {
+                    if lifecycle::core_running(cx) && this.version.read(cx).is_none() {
+                        this.fetch_version(cx);
+                    }
+                }
+                CoreEvent::Visibility(false) => {}
             }),
         ];
         let mut s = Sidebar { version, version_task: None, _subs: subs };
@@ -777,15 +802,30 @@ impl Sidebar {
     }
 
     /// The sidebar owns the version fetch; the overview reads the shared store.
+    /// Retries briefly after a start or restart because Clash API can take a moment to bind.
     fn fetch_version(&mut self, cx: &mut Context<Self>) {
         let ep = clash::Endpoint::current(cx);
         let store = self.version.clone();
         self.version_task = Some(cx.spawn(async move |_, cx| {
-            let v = clash::version(ep).await.ok();
-            let _ = store.update(cx, |s, cx| {
-                *s = v;
-                cx.notify();
-            });
+            const DELAYS_MS: &[u64] = &[0, 400, 600, 800, 1000, 1000, 1500, 1500, 2000, 2000];
+            for &delay_ms in DELAYS_MS {
+                if delay_ms > 0 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay_ms))
+                        .await;
+                }
+                let still_running = cx.update(|cx| lifecycle::core_running(cx));
+                if !still_running {
+                    return;
+                }
+                if let Ok(v) = clash::version(ep.clone()).await {
+                    let _ = store.update(cx, |s, cx| {
+                        *s = Some(v);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
         }));
     }
 

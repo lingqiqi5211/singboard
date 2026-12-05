@@ -140,13 +140,15 @@ fn map_state(s: &str) -> CoreState {
 #[cfg(windows)]
 pub async fn service_status() -> Result<ServiceStatus, String> {
     let s = call(|c| async move { core::service::status(&c).await }).await?;
+    let exit_code = core::service::failed_exit_code(&s);
     Ok(ServiceStatus {
         state: map_state(&s.state),
         pid: s.pid,
         uptime_seconds: s.uptime_seconds,
         cpu_percent: None,
         memory_bytes: None,
-        exit_code: core::service::failed_exit_code(&s),
+        exit_code,
+        last_error: s.last_error,
     })
 }
 
@@ -160,6 +162,7 @@ pub async fn service_status() -> Result<ServiceStatus, String> {
         cpu_percent: None,
         memory_bytes: None,
         exit_code: core::macos::failed_exit_code(&s),
+        last_error: None,
     })
 }
 
@@ -244,6 +247,26 @@ pub async fn service_uninstall() -> Result<(), String> {
     return call(|c| async move { core::service::uninstall(&c).await }).await;
     #[cfg(target_os = "macos")]
     return Err("macOS 使用子进程模式，无需卸载系统服务".into());
+}
+
+pub async fn service_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    return call(|c| async move { core::service::autostart_enabled(&c).await }).await;
+    #[cfg(target_os = "macos")]
+    return false;
+}
+
+pub async fn service_set_autostart(enabled: bool, delay_seconds: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    return call(move |c| async move {
+        core::service::set_autostart(&c, enabled, delay_seconds).await
+    })
+    .await;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (enabled, delay_seconds);
+        Ok(())
+    }
 }
 
 pub async fn service_error_log() -> Result<String, String> {

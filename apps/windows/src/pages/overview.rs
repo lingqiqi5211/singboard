@@ -546,7 +546,12 @@ impl Render for Overview {
         let traffic = traffic::entity(cx);
         let traffic = traffic.read(cx);
         let status = if !running {
-            (format!("sing-box {service_text}"), t.faint)
+            match svc.busy {
+                Some(service::Busy::Starting) => ("正在启动".into(), t.warn),
+                Some(service::Busy::Restarting) => ("正在重启".into(), t.warn),
+                Some(service::Busy::Stopping) => ("正在停止".into(), t.warn),
+                None => (format!("sing-box {service_text}"), t.faint),
+            }
         } else if traffic.state == SocketState::Failed || feed.status == SocketState::Failed {
             ("Clash API 地址无效".into(), t.err)
         } else if traffic.failures.max(feed.failures) >= 3 {

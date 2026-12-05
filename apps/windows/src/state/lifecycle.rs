@@ -110,16 +110,15 @@ impl Lifecycle {
                 configops_up(cx, false);
                 return;
             }
-            if let (Some(u), Some(prev_u)) = (uptime, self.last_uptime) {
-                if u + 2 < prev_u {
-                    cx.emit(CoreEvent::Restarted);
-                }
+            let pid_changed = matches!((pid, self.last_pid), (Some(p), Some(prev_p)) if p != prev_p);
+            let uptime_dropped =
+                matches!((uptime, self.last_uptime), (Some(u), Some(prev_u)) if u + 2 < prev_u);
+            if uptime_dropped || pid_changed {
+                cx.emit(CoreEvent::Restarted);
             }
             self.last_uptime = uptime;
-            if let (Some(p), Some(prev_p)) = (pid, self.last_pid) {
-                if p != prev_p {
-                    configops_up(cx, true);
-                }
+            if pid_changed {
+                configops_up(cx, true);
             }
             self.last_pid = pid;
         } else if prev == Some(CoreState::Running) || prev.is_none() || prev != Some(state) {

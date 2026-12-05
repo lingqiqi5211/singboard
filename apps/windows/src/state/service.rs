@@ -48,11 +48,21 @@ pub struct ServiceStatus {
     pub memory_bytes: Option<u64>,
     /// Set while the service is stopped after the core exited abnormally.
     pub exit_code: Option<u32>,
+    /// Failure detail reported directly by the resident service daemon.
+    pub last_error: Option<String>,
 }
 
 impl Default for ServiceStatus {
     fn default() -> Self {
-        Self { state: CoreState::Unknown, pid: None, uptime_seconds: None, cpu_percent: None, memory_bytes: None, exit_code: None }
+        Self {
+            state: CoreState::Unknown,
+            pid: None,
+            uptime_seconds: None,
+            cpu_percent: None,
+            memory_bytes: None,
+            exit_code: None,
+            last_error: None,
+        }
     }
 }
 
@@ -94,23 +104,34 @@ impl Service {
     }
 
     fn apply(&mut self, s: ServiceStatus, cx: &mut Context<Self>) {
-        match s.exit_code {
-            Some(code) if self.failure.as_ref().is_none_or(|(c, _)| *c != code) => {
-                self.failure = Some((code, format!("服务退出码 {code}")));
-                cx.spawn(async move |this, cx| {
-                    let detail = backend::service_failure_detail(code).await;
-                    let _ = this.update(cx, |s, cx| {
-                        if let Some((_, text)) = s.failure.as_mut().filter(|(c, _)| *c == code) {
-                            *text = detail;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
+        if let Some(err) = s.last_error.clone() {
+            self.failure = Some((s.exit_code.unwrap_or(1), err));
+        } else {
+            match s.exit_code {
+                Some(code) if self.failure.as_ref().is_none_or(|(c, _)| *c != code) => {
+                    self.failure = Some((code, format!("服务退出码 {code}")));
+                    cx.spawn(async move |this, cx| {
+                        let detail = backend::service_failure_detail(code).await;
+                        let _ = this.update(cx, |s, cx| {
+                            if let Some((_, text)) = s.failure.as_mut().filter(|(c, _)| *c == code)
+                            {
+                                *text = detail;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                Some(_) => {}
+                None if matches!(
+                    s.state,
+                    CoreState::Running | CoreState::Starting | CoreState::NotInstalled
+                ) =>
+                {
+                    self.failure = None;
+                }
+                None => {}
             }
-            Some(_) => {}
-            None if s.state != CoreState::Unknown => self.failure = None,
-            None => {}
         }
         if let Some(c) = s.cpu_percent {
             self.cpu_history.push(c);
@@ -252,9 +273,30 @@ fn begin(cx: &mut App, busy: Busy) -> bool {
             return false;
         }
         s.busy = Some(busy);
+        s.failure = None;
         cx.notify();
         true
     })
+}
+
+fn record_action_error(error: &str, cx: &mut gpui::AsyncApp) {
+    if super::clash::is_elevation_cancelled(error) {
+        return;
+    }
+    let display = error
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find(|line| line.contains("panic:") || line.contains("FATAL"))
+        .or_else(|| error.lines().map(str::trim).rfind(|line| !line.is_empty()))
+        .unwrap_or(error)
+        .to_owned();
+    let _ = cx.update(|cx| {
+        entity(cx).update(cx, |s, cx| {
+            s.failure = Some((1, display));
+            cx.notify();
+        });
+    });
 }
 
 fn finish(cx: &mut gpui::AsyncApp) {
@@ -284,6 +326,8 @@ pub fn start_core(cx: &mut App) -> Task<Result<(), String>> {
         .await;
         if r.is_ok() {
             let _ = cx.update(|cx| super::configops::record_loaded_config(cx));
+        } else if let Err(error) = &r {
+            record_action_error(error, cx);
         }
         finish(cx);
         if r.is_ok() {
@@ -310,6 +354,8 @@ pub fn restart_core(cx: &mut App) -> Task<Result<(), String>> {
         .await;
         if r.is_ok() {
             let _ = cx.update(|cx| super::configops::record_loaded_config(cx));
+        } else if let Err(error) = &r {
+            record_action_error(error, cx);
         }
         finish(cx);
         if r.is_ok() {
@@ -323,7 +369,10 @@ pub fn restart_core(cx: &mut App) -> Task<Result<(), String>> {
 async fn confirm_api_ready(endpoint: super::clash::Endpoint, cx: &mut gpui::AsyncApp) {
     let result = backend::service_wait_api_ready(endpoint.url, endpoint.secret).await;
     let _ = cx.update(|cx| match result {
-        Ok(version) => super::toast::info(cx, format!("核心已启动，API 已连接 · {version}")),
+        Ok(version) => {
+            crate::shell::set_core_version(version.clone(), cx);
+            super::toast::info(cx, format!("核心已启动，API 已连接 · {version}"));
+        }
         Err(e) => super::toast::error_for(cx, e, 6000),
     });
 }
