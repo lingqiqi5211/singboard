@@ -6972,7 +6972,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-core"
-version = "5.2.1"
+version = "5.2.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -7024,7 +7024,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-gpui"
-version = "5.2.1"
+version = "5.2.2"
 dependencies = [
  "anyhow",
  "async-channel",
