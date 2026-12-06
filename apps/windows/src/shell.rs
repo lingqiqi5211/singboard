@@ -940,7 +940,8 @@ impl Sidebar {
         })
     }
 
-    /// `● sing-box 1.14.3  [服务模式]`: status dot and short version; the full version is in the tooltip.
+    /// Compact two-line core status footer so prerelease versions (e.g. `1.15.0-alpha.17`)
+    /// never crowd or overflow the mode badge past the sidebar edge; full version is in the tooltip.
     fn core_line(&self, cx: &App) -> impl IntoElement {
         let t = tk(cx);
         let running = service::entity(cx).read(cx).running();
@@ -961,30 +962,49 @@ impl Sidebar {
                 None => "sing-box 由 singboard 服务托管".into(),
             }
         };
-        ui::row()
+        ui::col()
             .id("sb-core")
-            .gap(px(5.))
-            .h(px(24.))
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(2.))
             .mx(px(2.))
             .px(px(6.))
-            .text_size(px(11.))
-            .whitespace_nowrap()
-            .child(ui::dot(if full.is_some() { t.ok } else { t.faint }, 6.))
-            .child(div().flex_none().text_color(t.muted).child("sing-box"))
-            .child(div().flex_none().font_family(MONO).text_color(t.faint).child(short))
-            .child(div().flex_1().min_w_0())
+            .py(px(2.))
+            .child(
+                ui::row()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .h(px(20.))
+                    .text_size(px(11.))
+                    .whitespace_nowrap()
+                    .child(ui::dot(if full.is_some() { t.ok } else { t.faint }, 6.))
+                    .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child("sing-box"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .h(px(18.))
+                            .px(px(6.))
+                            .rounded_full()
+                            .bg(with_alpha(t.accent, 0.10))
+                            .text_color(t.accent)
+                            .text_size(px(10.))
+                            .child(if cfg!(target_os = "macos") { "子进程" } else { "服务模式" }),
+                    ),
+            )
             .child(
                 div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .h(px(18.))
-                    .px(px(6.))
-                    .rounded_full()
-                    .bg(with_alpha(t.accent, 0.10))
-                    .text_color(t.accent)
-                    .text_size(px(10.))
-                    .child(if cfg!(target_os = "macos") { "子进程" } else { "服务模式" }),
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(11.))
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font_family(MONO)
+                    .text_color(t.faint)
+                    .truncate()
+                    .child(short),
             )
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
     }
@@ -1036,6 +1056,7 @@ impl Render for Sidebar {
             .collect();
         ui::col()
             .size_full()
+            .overflow_hidden()
             .px(px(8.))
             .pt(px(10.))
             .pb(px(10.))

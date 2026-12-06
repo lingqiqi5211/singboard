@@ -170,6 +170,46 @@ fn extract_from_zip(
     Ok(())
 }
 
+fn is_macho_binary(bytes: &[u8]) -> bool {
+    let Some(magic) = bytes.get(..4) else {
+        return false;
+    };
+    matches!(
+        magic,
+        [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+            | [0xCA, 0xFE, 0xBA, 0xBF]
+            | [0xBF, 0xBA, 0xFE, 0xCA]
+    )
+}
+
+fn prepare_raw_binary(
+    asset_path: &Path,
+    files_dir: &Path,
+    asset_digest: &str,
+) -> Result<(), String> {
+    let bytes = verify_archive(asset_path, asset_digest)?;
+    if bytes.len() as u64 > MAX_CORE_EXTRACT_BYTES {
+        return Err("核心文件超过大小上限".into());
+    }
+    if !is_macho_binary(&bytes) {
+        return Err("下载的文件不是有效的 macOS 可执行文件".into());
+    }
+    if files_dir.exists() {
+        std::fs::remove_dir_all(files_dir).map_err(|e| format!("清理临时目录失败: {}", e))?;
+    }
+    std::fs::create_dir_all(files_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    let dest = files_dir.join(CORE_BIN_NAME);
+    std::fs::write(&dest, bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("设置执行权限失败: {}", e))?;
+    Ok(())
+}
+
 fn prepare_core_file(
     asset_path: &Path,
     files_dir: &Path,
@@ -179,7 +219,7 @@ fn prepare_core_file(
     match asset_format {
         CoreAssetFormat::TarGz => extract_from_tar_gz(asset_path, files_dir, asset_digest),
         CoreAssetFormat::Zip => extract_from_zip(asset_path, files_dir, asset_digest),
-        CoreAssetFormat::Exe => Err("macOS 核心更新仅支持 tar.gz 或 zip 资产".into()),
+        CoreAssetFormat::Exe => prepare_raw_binary(asset_path, files_dir, asset_digest),
     }
 }
 
@@ -211,7 +251,10 @@ pub async fn probe_asset_core_hash(
     mirror: Option<String>,
 ) -> Result<String, String> {
     let asset_format = asset_format.unwrap_or(CoreAssetFormat::TarGz);
-    core_asset_hash(&asset_digest)?;
+    let digest_hash = core_asset_hash(&asset_digest)?;
+    if asset_format == CoreAssetFormat::Exe {
+        return Ok(digest_hash.to_ascii_lowercase());
+    }
     let _guard = UPDATE_LOCK
         .try_lock()
         .map_err(|_| "更新正在进行中".to_string())?;

@@ -415,17 +415,36 @@ pub fn asset_format_of(name: &str) -> Option<CoreAssetFormat> {
     }
 }
 
-/// 返回去掉扩展名的主干与格式优先级（压缩包优先于裸可执行文件）
-fn parse_asset_format(lower: &str, os: TargetOs) -> Option<(&str, u8)> {
+/// 识别无压缩包扩展名的裸可执行文件名（如 `sing-box_darwin_arm64`），
+/// 同时拒绝带未知字母后缀的文件（如 `.tar`、`.dylib`、`.exe` 等）。
+fn is_raw_unix_binary_name(lower: &str) -> bool {
+    if BLOCKED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+        || lower.ends_with(".zip")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".exe")
+    {
+        return false;
+    }
+    let tail = lower.rsplit(['-', '_']).next().unwrap_or(lower);
+    !tail
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| !ext.is_empty() && ext.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+/// 返回去掉扩展名的主干、资产格式与格式优先级（压缩包优先于裸可执行文件）
+fn parse_asset_format(lower: &str, os: TargetOs) -> Option<(&str, CoreAssetFormat, u8)> {
     if BLOCKED_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         return None;
     }
     match os {
         TargetOs::Windows => {
             if let Some(stem) = lower.strip_suffix(".zip") {
-                Some((stem, 0))
+                Some((stem, CoreAssetFormat::Zip, 0))
             } else {
-                lower.strip_suffix(".exe").map(|stem| (stem, 1))
+                lower
+                    .strip_suffix(".exe")
+                    .map(|stem| (stem, CoreAssetFormat::Exe, 1))
             }
         }
         TargetOs::Darwin => {
@@ -433,15 +452,19 @@ fn parse_asset_format(lower: &str, os: TargetOs) -> Option<(&str, u8)> {
                 .strip_suffix(".tar.gz")
                 .or_else(|| lower.strip_suffix(".tgz"))
             {
-                Some((stem, 0))
+                Some((stem, CoreAssetFormat::TarGz, 0))
+            } else if let Some(stem) = lower.strip_suffix(".zip") {
+                Some((stem, CoreAssetFormat::Zip, 1))
+            } else if is_raw_unix_binary_name(lower) {
+                Some((lower, CoreAssetFormat::Exe, 2))
             } else {
-                lower.strip_suffix(".zip").map(|stem| (stem, 1))
+                None
             }
         }
         TargetOs::Android => lower
             .strip_suffix(".tar.gz")
             .or_else(|| lower.strip_suffix(".tgz"))
-            .map(|stem| (stem, 0)),
+            .map(|stem| (stem, CoreAssetFormat::TarGz, 0)),
     }
 }
 
@@ -458,13 +481,13 @@ fn is_microarch_suffix(tokens: &[&str], index: usize) -> bool {
 }
 
 /// 按文件名为资产打分（越小越优先），不适用于目标平台时返回 None
-fn score_asset(name: &str, target: AssetTarget) -> Option<(u8, u8, u8, u8, usize)> {
+fn score_asset(name: &str, target: AssetTarget) -> Option<((u8, u8, u8, u8, usize), CoreAssetFormat)> {
     let trimmed = name.trim();
     if !valid_asset_name(trimmed) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let (stem, format_rank) = parse_asset_format(&lower, target.os)?;
+    let (stem, format, format_rank) = parse_asset_format(&lower, target.os)?;
     let tokens: Vec<&str> = stem
         .split(['-', '_', '.'])
         .filter(|s| !s.is_empty())
@@ -707,7 +730,7 @@ fn score_asset(name: &str, target: AssetTarget) -> Option<(u8, u8, u8, u8, usize
         )
     }));
     let core_name_rank = u8::from(!(lower.contains("sing-box") || lower.contains("singbox")));
-    Some((variant_rank, format_rank, arch_rank, core_name_rank, lower.len()))
+    Some(((variant_rank, format_rank, arch_rank, core_name_rank, lower.len()), format))
 }
 
 /// 按文件名打分挑选核心资产；`asset_format` 指定时只在该格式中挑选
@@ -720,11 +743,11 @@ fn pick_asset(
         .assets
         .iter()
         .filter_map(|asset| {
-            let format = asset_format_of(&asset.name)?;
+            let (score, format) = score_asset(&asset.name, target)?;
             if asset_format.is_some_and(|wanted| wanted != format) {
                 return None;
             }
-            score_asset(&asset.name, target).map(|score| (score, asset, format))
+            Some((score, asset, format))
         })
         .min_by_key(|(score, _, _)| *score)
         .map(|(_, asset, format)| (asset, format))
@@ -1451,6 +1474,43 @@ mod tests {
             arch: TargetArch::Arm64,
         };
         assert!(pick_asset(&release, android, None).is_err());
+    }
+
+    #[test]
+    fn picks_sing_box_p_raw_darwin_binary_and_prefers_archives() {
+        let darwin_arm64 = AssetTarget {
+            os: TargetOs::Darwin,
+            arch: TargetArch::Arm64,
+        };
+        let sing_box_p = release_with(&[
+            "sing-box_android_arm64",
+            "sing-box_darwin_arm64",
+            "sing-box_linux_amd64",
+            "sing-box_windows_amd64.exe",
+            "sing-box_windows_arm64.exe",
+            "SFA-1.14.7-universal-signed.apk",
+        ]);
+        let picked = pick_asset(&sing_box_p, darwin_arm64, None).unwrap();
+        assert_eq!(picked.asset_name, "sing-box_darwin_arm64");
+        assert_eq!(picked.asset_format, CoreAssetFormat::Exe);
+
+        let mixed = release_with(&[
+            "sing-box_darwin_arm64",
+            "sing-box-1.15.0-darwin-arm64.zip",
+            "sing-box-1.15.0-darwin-arm64.tar.gz",
+        ]);
+        let picked = pick_asset(&mixed, darwin_arm64, None).unwrap();
+        assert_eq!(picked.asset_name, "sing-box-1.15.0-darwin-arm64.tar.gz");
+        assert_eq!(picked.asset_format, CoreAssetFormat::TarGz);
+
+        let rejected = release_with(&[
+            "sing-box-darwin-arm64.dmg",
+            "sing-box-darwin-arm64.pkg",
+            "sing-box-darwin-arm64.exe",
+            "sing-box_darwin_arm64.sha256",
+            "sing-box_darwin_arm64.tar",
+        ]);
+        assert!(pick_asset(&rejected, darwin_arm64, None).is_err());
     }
 
     #[test]
