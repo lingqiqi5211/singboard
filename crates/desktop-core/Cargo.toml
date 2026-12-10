@@ -1,6 +1,6 @@
 [package]
 name = "singboard-desktop-core"
-version = "5.2.1"
+version = "5.2.3"
 edition = "2024"
 publish = false
 description = "Business logic of the desktop panels"

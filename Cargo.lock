@@ -6972,7 +6972,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-core"
-version = "5.2.2"
+version = "5.2.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -7004,7 +7004,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-desktop-core"
-version = "5.2.1"
+version = "5.2.3"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -7024,7 +7024,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-gpui"
-version = "5.2.2"
+version = "5.2.3"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7047,7 +7047,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-service"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "embed-resource",
  "serde",
