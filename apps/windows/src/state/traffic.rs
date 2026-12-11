@@ -2,6 +2,9 @@
 //! sockets plus 60-point histories. Started/stopped by the app lifecycle in
 //! `state::lifecycle`.
 
+use std::sync::OnceLock;
+use std::time::Instant;
+
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, Global, Task};
 
@@ -10,7 +13,16 @@ use super::{
     clash::{self, Endpoint, MemoryMsg, TrafficMsg, WsEvent, WsGuard},
 };
 
-pub const MAX_POINTS: usize = 60;
+/// 60s visible window + ~1.4s display lag + left overscan for spline tangents.
+pub const MAX_POINTS: usize = 66;
+
+/// Sub-millisecond monotonic clock anchored to Unix epoch milliseconds once per process.
+/// Keeps sample timestamps and high-refresh chart frames on the exact same monotonic clock.
+pub fn now_mono_ms() -> f64 {
+    static ANCHOR: OnceLock<(Instant, f64)> = OnceLock::new();
+    let (origin, base_ms) = ANCHOR.get_or_init(|| (Instant::now(), now_ms() as f64));
+    base_ms + origin.elapsed().as_secs_f64() * 1000.
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketState {
@@ -29,7 +41,7 @@ fn empty_history() -> Vec<Point> {
 }
 
 fn push(h: &mut Vec<Point>, v: f64) {
-    h.push((now_ms(), Some(v)));
+    h.push((now_mono_ms().round() as i64, Some(v)));
     if h.len() > MAX_POINTS {
         let n = h.len() - MAX_POINTS;
         h.drain(..n);

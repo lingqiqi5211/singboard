@@ -101,6 +101,9 @@ struct Overview {
     intro_task: Option<Task<()>>,
     /// Eased wheel scrolling for the page.
     scroll: motion::SmoothScroll,
+    /// Retained continuous-motion chart views (self-animated at display refresh rate).
+    traffic_chart: Entity<charts::TrafficChart>,
+    sparks: [Entity<charts::SparkChart>; 4],
 }
 
 /// Stagger step between intro items and the time after which the wrappers are dropped.
@@ -149,6 +152,7 @@ impl Overview {
                 | CoreEvent::EndpointChanged { .. }
                 | CoreEvent::Up { .. } => {
                     page.paused = None;
+                    page.sync_charts_pause(cx);
                     page.proxies = None;
                     page.proxy_task = None;
                     page.probes.reset();
@@ -159,6 +163,13 @@ impl Overview {
             cx.notify();
         })
         .detach();
+        let traffic_chart = cx.new(charts::TrafficChart::new);
+        let sparks = [
+            cx.new(|cx| charts::SparkChart::new(charts::SparkMetric::Down, cx)),
+            cx.new(|cx| charts::SparkChart::new(charts::SparkMetric::Up, cx)),
+            cx.new(|cx| charts::SparkChart::new(charts::SparkMetric::Connections, cx)),
+            cx.new(|cx| charts::SparkChart::new(charts::SparkMetric::Memory, cx)),
+        ];
         let mut page = Self {
             paused: None,
             group: GroupBy::Rule,
@@ -171,6 +182,8 @@ impl Overview {
             intro: true,
             intro_task: None,
             scroll: motion::SmoothScroll::new(),
+            traffic_chart,
+            sparks,
         };
         page.start_proxy_refresh(cx);
         page.start_probes(cx);
@@ -250,7 +263,37 @@ impl Overview {
         if self.paused.take().is_none() {
             self.paused = Some(Dashboard::current(cx));
         }
+        self.sync_charts_pause(cx);
         cx.notify();
+    }
+
+    fn sync_charts_pause(&self, cx: &mut Context<Self>) {
+        if let Some(snap) = &self.paused {
+            let frozen_end = self.traffic_chart.read(cx).current_display_end();
+            self.traffic_chart.update(cx, |chart, cx| {
+                chart.set_paused(
+                    Some((snap.down_history.clone(), snap.up_history.clone(), frozen_end)),
+                    cx,
+                );
+            });
+            let histories = [
+                &snap.down_history,
+                &snap.up_history,
+                &snap.connection_history,
+                &snap.memory_history,
+            ];
+            for (spark, history) in self.sparks.iter().zip(histories) {
+                spark.update(cx, |chart, cx| {
+                    chart.set_paused(Some((history.clone(), frozen_end)), cx);
+                });
+            }
+        } else {
+            self.traffic_chart
+                .update(cx, |chart, cx| chart.set_paused(None, cx));
+            for spark in &self.sparks {
+                spark.update(cx, |chart, cx| chart.set_paused(None, cx));
+            }
+        }
     }
 
     fn exit_panel(&self, running: bool, mode: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -664,7 +707,7 @@ impl Render for Overview {
         let notice = (!running).then(|| {
             card(cx).child(crate::notice::service_notice("overview-notice", "概览数据", settled, cx))
         });
-        let summary = kpis(&current, intro, cx);
+        let summary = kpis(&current, &self.sparks, intro, cx);
         // A flex column, so the plot can grow into the height the neighbouring panel sets.
         let plot = card(cx)
             .flex()
@@ -678,11 +721,7 @@ impl Render for Overview {
                     .child(legend("下载", t.down, cx))
                     .child(legend("上传", t.up, cx)),
             )
-            .child(charts::traffic(
-                &current.down_history,
-                &current.up_history,
-                cx,
-            ))
+            .child(self.traffic_chart.clone())
             .when(
                 current.down_history.iter().all(|p| p.1.is_none())
                     && current.up_history.iter().all(|p| p.1.is_none()),
@@ -782,7 +821,7 @@ fn legend(label: &'static str, color: Hsla, cx: &App) -> Div {
         .child(subtle(label, cx))
 }
 
-fn kpis(data: &Dashboard, intro: bool, cx: &App) -> Div {
+fn kpis(data: &Dashboard, sparks: &[Entity<charts::SparkChart>; 4], intro: bool, cx: &App) -> Div {
     let t = ui::tk(cx);
     let no_value = || "—".to_owned();
     let total = |value| format!("累计 {}", ui::fmt_bytes(value));
@@ -801,14 +840,14 @@ fn kpis(data: &Dashboard, intro: bool, cx: &App) -> Div {
             "下载",
             data.down.map_or_else(no_value, ui::fmt_speed),
             data.connections.as_ref().map(|s| total(s.down)),
-            &data.down_history,
+            sparks[0].clone(),
             t.down,
         ),
         (
             "上传",
             data.up.map_or_else(no_value, ui::fmt_speed),
             data.connections.as_ref().map(|s| total(s.up)),
-            &data.up_history,
+            sparks[1].clone(),
             t.up,
         ),
         (
@@ -817,7 +856,7 @@ fn kpis(data: &Dashboard, intro: bool, cx: &App) -> Div {
                 .as_ref()
                 .map_or_else(no_value, |s| s.active.len().to_string()),
             protocols,
-            &data.connection_history,
+            sparks[2].clone(),
             t.accent,
         ),
         (
@@ -829,7 +868,7 @@ fn kpis(data: &Dashboard, intro: bool, cx: &App) -> Div {
                     let peak = charts::peak(&data.memory_history);
                     (peak > 0.).then(|| format!("峰值 {}", ui::fmt_bytes(peak)))
                 }),
-            &data.memory_history,
+            sparks[3].clone(),
             t.ok,
         ),
     ];
@@ -842,7 +881,7 @@ fn kpis(data: &Dashboard, intro: bool, cx: &App) -> Div {
             metrics
                 .into_iter()
                 .enumerate()
-                .map(|(i, (label, value, secondary, history, color))| {
+                .map(|(i, (label, value, secondary, spark, color))| {
                     let (number, unit) = value.rsplit_once(' ').unwrap_or((&value, ""));
                     let card = card(cx)
                         .pb(px(10.))
@@ -891,7 +930,7 @@ fn kpis(data: &Dashboard, intro: bool, cx: &App) -> Div {
                                         .bottom_0()
                                         .right_0()
                                         .items_center()
-                                        .child(charts::spark(history, color)),
+                                        .child(spark),
                                 ),
                         );
                     if intro {
