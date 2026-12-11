@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 desktop-core = { package = "singboard-desktop-core", path = "../../crates/desktop-core" }
-gpui-kit = { version = "0.11.0", features = ["tree-sitter", "gpui-fast"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-fast", "component", "assets", "tree-sitter"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,6 +27,7 @@ async-channel = "2"
 tray-icon = { version = "0.25", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+gpui-fast = { version = "0.1.22", default-features = false, features = ["windows-manifest-provided-by-host"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]

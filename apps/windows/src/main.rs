@@ -168,12 +168,20 @@ fn main() {
             pages::settings::on_window_open(window, cx);
             shell
         });
-        match opened {
+        cx.spawn(async move |cx| match opened.await {
             Ok((handle, _)) => {
-                if hidden { state::lifecycle::set_visible(cx, false); }
-                native::listen(handle, receiver, cx);
+                let _ = cx.update(|cx| {
+                    if hidden {
+                        state::lifecycle::set_visible(cx, false);
+                    }
+                    native::listen(handle, receiver, cx);
+                });
             }
-            Err(e) => { eprintln!("打开窗口失败：{e:?}"); cx.quit(); }
-        }
+            Err(e) => {
+                eprintln!("打开窗口失败：{e:?}");
+                let _ = cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }
