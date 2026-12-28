@@ -164,7 +164,7 @@ fn ensure_daemon(service: &str) -> Result<u32, String> {
     wait_daemon_ready(service)
 }
 
-fn confirm_start(status: DaemonStatus) -> Result<(), String> {
+pub(super) fn confirm_start(status: DaemonStatus) -> Result<(), String> {
     if status.core_state == CoreLifecycleState::Running {
         Ok(())
     } else {

@@ -291,13 +291,14 @@ async fn run_singbox_check(
     let cwd = resolve_working_dir(working_dir, config_path)?;
     let mut command = tokio::process::Command::new(&singbox_path);
     command
-        .args(["check", "-c", &config_path])
+        .args(["check", "--disable-color", "-c", &config_path])
         .current_dir(&cwd);
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let output = command
-        .output()
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
         .await
+        .map_err(|_| "配置校验超过 30 秒，已停止校验。请检查内核、工作目录和配置文件。".to_string())?
         .map_err(|e| format!("无法运行 sing-box 校验：{}", e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

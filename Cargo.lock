@@ -6578,7 +6578,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-service"
-version = "2.0.6"
+version = "2.0.6-gpui.1"
 dependencies = [
  "embed-resource",
  "serde",

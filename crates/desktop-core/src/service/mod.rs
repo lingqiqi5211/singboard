@@ -224,7 +224,7 @@ pub async fn start(ctx: &CoreContext) -> Result<(), String> {
     let (service, daemon_pid, _) = query_running_daemon(ctx).await?;
     if let Some(pid) = daemon_pid {
         match control::start_core(&service, pid).await {
-            Ok(_) => return Ok(()),
+            Ok(status) => return install::confirm_start(status),
             Err(ClientError::Unavailable(_)) => {}
             Err(ClientError::Rejected(msg) | ClientError::Protocol(msg)) => return Err(msg),
         }
@@ -252,7 +252,7 @@ pub async fn restart(ctx: &CoreContext) -> Result<(), String> {
     let (service, daemon_pid, _) = query_running_daemon(ctx).await?;
     if let Some(pid) = daemon_pid {
         match control::restart_core(&service, pid).await {
-            Ok(_) => return Ok(()),
+            Ok(status) => return install::confirm_start(status),
             Err(ClientError::Unavailable(_)) => {}
             Err(ClientError::Rejected(msg) | ClientError::Protocol(msg)) => return Err(msg),
         }

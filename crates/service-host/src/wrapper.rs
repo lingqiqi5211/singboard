@@ -376,6 +376,7 @@ struct ProbeTarget {
 struct StartupProbes {
     endpoints: Vec<ProbeTarget>,
     cache_db: Option<PathBuf>,
+    remote_rules: bool,
 }
 
 fn strip_jsonc(input: &str) -> String {
@@ -569,6 +570,9 @@ fn parse_startup_probes(config_text: &str, work_dir: &Path) -> StartupProbes {
     StartupProbes {
         endpoints,
         cache_db,
+        remote_rules: root["route"]["rule_set"]
+            .as_array()
+            .is_some_and(|sets| sets.iter().any(|set| set["type"] == "remote")),
     }
 }
 
@@ -1007,6 +1011,9 @@ fn start_core_with_retries(
     let mut last_error: Option<String> = None;
     let mut retry_warning: Option<String> = None;
     let total = timeouts.len();
+    // A cold rule-set download can outlive the first probe window. Share the
+    // existing budget across attempts, retrying only early transient exits.
+    let rule_deadline = probes.remote_rules.then(|| Instant::now() + timeouts.iter().sum::<Duration>());
 
     for (index, &timeout) in timeouts.iter().enumerate() {
         if is_cancelled() {
@@ -1033,6 +1040,15 @@ fn start_core_with_retries(
             .map(|(target, _)| target.clone())
             .collect();
 
+        let timeout = if let Some(deadline) = rule_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            remaining
+        } else {
+            timeout
+        };
         let mut child = spawn_attempt()?;
         match wait_for_core_ready(
             &mut child,
@@ -1060,6 +1076,9 @@ fn start_core_with_retries(
                 let stderr = read_stderr_output(&child);
                 let _ = terminate_core_immediately(child);
                 if let Some(stderr) = stderr {
+                    if stderr.contains("ENABLE_DEPRECATED_IMPLICIT_DEFAULT_HTTP_CLIENT") {
+                        return Err(format!("{}。当前内核需要显式的 HTTP 客户端。请在配置中添加 http_clients，并检查远程规则集的下载设置。", stderr.trim_end()));
+                    }
                     if !retryable_startup_error(&stderr) {
                         return Err(stderr);
                     }
@@ -1075,6 +1094,9 @@ fn start_core_with_retries(
             }
             ReadyOutcome::TimedOut(detail) => {
                 let _ = terminate_core_immediately(child);
+                if probes.remote_rules {
+                    return Err(format!("{detail}\n启动超时，请检查远程规则集下载地址、网络连接和 API 监听配置。"));
+                }
                 last_error = Some(detail);
             }
         }
@@ -1851,6 +1873,10 @@ fn run_supervisor_loop(
                 return Err(err);
             }
         };
+        if probes.remote_rules && self_heals_used == 0 {
+            state.lock().unwrap().last_startup_warning =
+                Some("正在等待核心就绪，首次下载远程规则集可能需要一些时间。".into());
+        }
         let timeouts = backend.startup_timeouts();
         let retry_delay = backend.retry_delay();
         let fallback_alive = backend.fallback_alive();
@@ -2561,7 +2587,7 @@ fn spawn_singbox(
     work_dir: &Path,
 ) -> Result<CoreProcess, String> {
     let mut cmd = Command::new(singbox_path);
-    cmd.args(["run", "-c", config_path, "-D", &work_dir.to_string_lossy()])
+    cmd.args(["run", "--disable-color", "-c", config_path, "-D", &work_dir.to_string_lossy()])
         .current_dir(
             std::path::Path::new(singbox_path)
                 .parent()
@@ -2857,6 +2883,9 @@ mod tests {
         }
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "DEBUG[0000] startup stalled after tun init");
+        if let Ok(ms) = std::env::var("SINGBOARD_SUPERVISOR_MOCK_DELAY_MS") {
+            std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+        }
         let _ = stderr.flush();
         if let Ok(addr_str) = std::env::var("SINGBOARD_SUPERVISOR_MOCK_HTTP_ADDR") {
             let freeze_after_ms = std::env::var("SINGBOARD_SUPERVISOR_MOCK_FREEZE_MS")
@@ -2901,6 +2930,50 @@ mod tests {
     }
 
     #[test]
+    fn remote_rules_keep_the_original_process_until_ready_or_cancelled() {
+        for cancel in [false, true] {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let config = format!(r#"{{
+                // A remote set can delay opening the Clash API.
+                "route": {{"rule_set":[{{"type":"remote","tag":"example"}}]}},
+                "experimental": {{"clash_api": {{"external_controller":"{addr}"}}}}
+            }}"#);
+            let probes = parse_startup_probes(&config, Path::new("."));
+            assert!(probes.remote_rules);
+            assert!(!parse_startup_probes(&config.replace("remote", "local"), Path::new(".")).remote_rules);
+            let started = Instant::now();
+            let mut attempts = 0;
+            let result = start_core_with_retries(
+                &probes,
+                &[Duration::from_millis(200), Duration::from_secs(4)],
+                Duration::ZERO,
+                Duration::from_millis(100),
+                &|| cancel && started.elapsed() >= Duration::from_millis(350),
+                || {
+                    attempts += 1;
+                    let mut cmd = Command::new(std::env::current_exe().unwrap());
+                    cmd.args(["--exact", "wrapper::tests::hung_startup_fixture", "--nocapture"])
+                        .env("SINGBOARD_HUNG_STARTUP_FIXTURE", "1")
+                        .env("SINGBOARD_SUPERVISOR_MOCK_HTTP_ADDR", addr.to_string())
+                        .env("SINGBOARD_SUPERVISOR_MOCK_DELAY_MS", "700")
+                        .stdout(Stdio::null())
+                        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+                    CoreProcess::spawn(&mut cmd)
+                },
+                |_, _, detail| panic!("unexpected retry: {detail}"),
+            ).unwrap();
+            assert_eq!(attempts, 1);
+            match result {
+                StartResult::Stopped => assert!(cancel),
+                StartResult::Ready { child, .. } => {
+                    terminate_core_immediately(child).unwrap();
+                    assert!(!cancel);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hung_startup_kills_wedged_process_and_recovers_on_retry() {
         use std::os::windows::io::AsHandle;
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -2928,6 +3001,7 @@ mod tests {
                 },
             ],
             cache_db: None,
+            remote_rules: false,
         };
 
         let attempts = AtomicUsize::new(0);
@@ -3168,6 +3242,7 @@ mod tests {
                 StartupProbes {
                     endpoints: self.probes.endpoints.clone(),
                     cache_db: self.probes.cache_db.clone(),
+                    remote_rules: self.probes.remote_rules,
                 },
             ))
         }
@@ -3661,6 +3736,7 @@ mod tests {
                     addrs: vec![addr],
                 }],
                 cache_db: None,
+                remote_rules: false,
             },
             post_start_offsets: vec![Duration::from_millis(180), Duration::from_millis(360)],
             post_start_timeout: Duration::from_millis(200),
@@ -3755,6 +3831,7 @@ mod tests {
                     addrs: vec![addr],
                 }],
                 cache_db: None,
+                remote_rules: false,
             },
             post_start_offsets: vec![Duration::from_millis(550)],
             post_start_timeout: Duration::from_millis(180),
