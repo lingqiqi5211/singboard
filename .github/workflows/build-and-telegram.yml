@@ -68,7 +68,9 @@ jobs:
 
   build-macos:
     name: Build macOS app (arm64)
-    runs-on: macos-latest
+    # Cross-compile for Apple Silicon without depending on the arm64 runner pool.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     env:
       SINGBOARD_PANEL_UPDATE_REPO: ${{ github.repository }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -149,7 +151,10 @@ jobs:
           </plist>
           EOF
 
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(lipo -archs "$app/Contents/MacOS/singboard")" = arm64
           codesign --force --deep --sign - "$app"
+          codesign --verify --strict "$app"
 
           mkdir -p "$RUNNER_TEMP/dmg-root" out
           cp -R "$app" "$RUNNER_TEMP/dmg-root/Singboard.app"

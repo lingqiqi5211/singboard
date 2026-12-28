@@ -250,7 +250,9 @@ jobs:
   build-macos:
     name: Build macOS app (arm64)
     needs: prepare
-    runs-on: macos-latest
+    # Cross-compile for Apple Silicon without depending on the arm64 runner pool.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -337,7 +339,10 @@ jobs:
           </plist>
           EOF
 
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(lipo -archs "$app/Contents/MacOS/singboard")" = arm64
           codesign --force --deep --sign - "$app"
+          codesign --verify --strict "$app"
 
           mkdir -p "$RUNNER_TEMP/dmg-root" release
           cp -R "$app" "$RUNNER_TEMP/dmg-root/Singboard.app"
