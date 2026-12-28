@@ -625,7 +625,7 @@ impl ConfigPage {
                 Ok::<_, String>((changed, backup, applied))
             }
             .await;
-            let restart_task = ops::in_window(&page, cx, |page, _, cx| {
+            let _ = ops::in_window(&page, cx, |page, _, cx| {
                 let mut task = None;
                 match result {
                     Ok((changed, backup, applied)) => {
@@ -679,29 +679,22 @@ impl ConfigPage {
                     }
                     Err(error) => toast::error(cx, format!("保存失败：{error}")),
                 }
-                if task.is_none() {
-                    page.saving = false;
-                    ops::finish(cx, &id);
-                }
+                // The service owns its own busy state. Release the saved profile
+                // now, even if navigation drops this page during a long start.
+                page.saving = false;
+                ops::finish(cx, &id);
                 cx.notify();
-                task
-            })
-            .ok()
-            .flatten();
-            if let Some(task) = restart_task {
-                let result = task.await;
-                let _ = ops::in_window(&page, cx, |page, _, cx| {
-                    page.saving = false;
-                    ops::finish(cx, &id);
-                    match result {
-                        Ok(()) => toast::info(cx, "配置已应用，内核已启动"),
-                        Err(error) => {
-                            toast::error(cx, format!("配置已应用，启动或重启内核失败：{error}"))
-                        }
-                    }
-                    cx.notify();
-                });
-            }
+                if let Some(task) = task {
+                    cx.spawn(async move |_, cx| {
+                        let result = task.await;
+                        cx.update(|cx| match result {
+                            Ok(()) => toast::info(cx, "配置已应用，内核已启动"),
+                            Err(error) if error == service::START_CANCELLED => {}
+                            Err(error) => toast::error(cx, format!("配置已应用，启动或重启内核失败：{error}")),
+                        });
+                    }).detach();
+                }
+            });
         })
         .detach();
     }

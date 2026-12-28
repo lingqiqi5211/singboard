@@ -88,10 +88,15 @@ pub struct Service {
     pub failure: Option<(u32, String)>,
     polling: bool,
     generation: u64,
+    action_id: u64,
     _loop: Option<Task<()>>,
 }
 
 impl Service {
+    pub fn can_cancel_start(&self) -> bool {
+        cfg!(windows) && self.status.state == CoreState::Starting && self.busy != Some(Busy::Stopping)
+    }
+
     pub fn running(&self) -> bool {
         self.status.state == CoreState::Running
     }
@@ -220,6 +225,7 @@ pub fn init(cx: &mut App) {
             failure: None,
             polling: false,
             generation: 0,
+            action_id: 0,
             _loop: Some(lp),
         }
     });
@@ -249,11 +255,15 @@ pub async fn resolve_active_config_path(profile: Option<super::appcfg::ConfigPro
 }
 
 /// `prepareCoreStart`: validate + copy the active config to the running config.
-async fn prepare_core_start(cfg: super::appcfg::AppConfig) -> Result<(), String> {
+pub(crate) async fn prepare_core_start(cfg: &super::appcfg::AppConfig) -> Result<(), String> {
     if cfg.singbox_path.trim().is_empty() {
-        return Err("请先配置 sing-box 路径".into());
+        return Err("请先在「设置 → 内核与服务」选择 sing-box 程序和工作目录。".into());
     }
-    let active = resolve_active_config_path(cfg.active_profile().cloned()).await;
+    let active = match cfg.active_profile() {
+        Some(profile) => Some(resolve_active_config_path(Some(profile.clone())).await
+            .ok_or("找不到当前配置，请在「配置」页重新下载或选择其他配置。")?),
+        None => None,
+    };
     let r: Result<(), String> = async {
         match active {
             Some(path) => {
@@ -262,6 +272,10 @@ async fn prepare_core_start(cfg: super::appcfg::AppConfig) -> Result<(), String>
             }
             None => {
                 let run = backend::running_config_path().await?;
+                let path = std::path::PathBuf::from(&run);
+                if !backend::call_blocking(move |_| path.is_file()).await {
+                    return Err("尚无运行配置，请在「配置」页导入本地文件或订阅并设为当前配置。".into());
+                }
                 backend::validate_config(cfg.singbox_path.clone(), run, cfg.working_dir.clone()).await?;
             }
         }
@@ -271,15 +285,19 @@ async fn prepare_core_start(cfg: super::appcfg::AppConfig) -> Result<(), String>
     r.map_err(|e| format!("配置文件校验或同步失败：\n{e}"))
 }
 
-fn begin(cx: &mut App, busy: Busy) -> bool {
+pub const START_CANCELLED: &str = "已取消启动";
+
+fn begin(cx: &mut App, busy: Busy) -> Option<u64> {
     entity(cx).update(cx, |s, cx| {
-        if s.busy.is_some() {
-            return false;
+        let cancelling = busy == Busy::Stopping && s.can_cancel_start();
+        if !cancelling && (s.busy.is_some() || matches!(s.status.state, CoreState::Starting | CoreState::Stopping)) {
+            return None;
         }
+        s.action_id += 1;
         s.busy = Some(busy);
         s.failure = None;
         cx.notify();
-        true
+        Some(s.action_id)
     })
 }
 
@@ -312,94 +330,119 @@ fn finish(cx: &mut gpui::AsyncApp) {
     });
 }
 
-/// Start the core (validate + sync + service_start). Errors are returned for the caller to toast.
 pub fn start_core(cx: &mut App) -> Task<Result<(), String>> {
-    if !begin(cx, Busy::Starting) {
-        return Task::ready(Ok(()));
-    }
-    let cfg = super::appcfg::get(cx);
-    let singbox_path = cfg.singbox_path.clone();
-    let working_dir = cfg.working_dir.clone();
-    let endpoint = super::clash::Endpoint::current(cx);
-    cx.spawn(async move |cx| {
-        let r = async {
-            prepare_core_start(cfg).await?;
-            backend::service_start(singbox_path, working_dir).await?;
-            Ok::<(), String>(())
-        }
-        .await;
-        if r.is_ok() {
-            let _ = cx.update(|cx| super::configops::record_loaded_config(cx));
-        } else if let Err(error) = &r {
-            record_action_error(error, cx);
-        }
-        finish(cx);
-        if r.is_ok() {
-            confirm_api_ready(endpoint, cx).await;
-        }
-        r
-    })
+    launch(cx, Busy::Starting)
 }
 
 pub fn restart_core(cx: &mut App) -> Task<Result<(), String>> {
-    if !begin(cx, Busy::Restarting) {
-        return Task::ready(Ok(()));
-    }
-    let cfg = super::appcfg::get(cx);
-    let singbox_path = cfg.singbox_path.clone();
-    let working_dir = cfg.working_dir.clone();
-    let endpoint = super::clash::Endpoint::current(cx);
-    cx.spawn(async move |cx| {
-        let r = async {
-            prepare_core_start(cfg).await?;
-            backend::service_restart(singbox_path, working_dir).await?;
-            Ok::<(), String>(())
-        }
-        .await;
-        if r.is_ok() {
-            let _ = cx.update(|cx| super::configops::record_loaded_config(cx));
-        } else if let Err(error) = &r {
-            record_action_error(error, cx);
-        }
-        finish(cx);
-        if r.is_ok() {
-            confirm_api_ready(endpoint, cx).await;
-        }
-        r
-    })
+    launch(cx, Busy::Restarting)
 }
 
-/// After a successful start, tells whether the Clash API answers (a few short probes).
-async fn confirm_api_ready(endpoint: super::clash::Endpoint, cx: &mut gpui::AsyncApp) {
-    let result = backend::service_wait_api_ready(endpoint.url, endpoint.secret).await;
-    let _ = cx.update(|cx| match result {
-        Ok(version) => {
-            crate::shell::set_core_version(version.clone(), cx);
-            super::toast::info(cx, format!("核心已启动，API 已连接 · {version}"));
+fn launch(cx: &mut App, action: Busy) -> Task<Result<(), String>> {
+    let cfg = super::appcfg::get(cx);
+    let state = status(cx).state;
+    if cfg.singbox_path.trim().is_empty() || state == CoreState::NotInstalled {
+        // Applying a profile may call us inside ConfigPage::update. Navigation
+        // checks for unsaved changes by reading that same entity.
+        cx.defer(|cx| super::nav::go_anchor(cx, super::nav::Page::Settings, Some("core")));
+        let message = if cfg.singbox_path.trim().is_empty() {
+            "请先设置 sing-box 程序和工作目录。"
+        } else {
+            "请先安装 Windows 服务，安装后再启动核心。"
+        };
+        return Task::ready(Err(message.into()));
+    }
+    let Some(id) = begin(cx, action) else {
+        return Task::ready(Err("核心正在执行其他操作，请稍候。".into()));
+    };
+    let endpoint = super::clash::Endpoint::current(cx);
+    cx.spawn(async move |cx| {
+        let result = async {
+            prepare_core_start(&cfg).await?;
+            if cx.update(|cx| entity(cx).read(cx).action_id != id) {
+                return Err(START_CANCELLED.into());
+            }
+            if action == Busy::Restarting {
+                backend::service_restart(cfg.singbox_path, cfg.working_dir).await
+            } else {
+                backend::service_start(cfg.singbox_path, cfg.working_dir).await
+            }
+        }.await;
+        // A stop can complete before the pending start reply arrives.
+        if cx.update(|cx| entity(cx).read(cx).action_id != id) {
+            return Err(START_CANCELLED.into());
         }
-        Err(e) => super::toast::error_for(cx, e, 6000),
-    });
+        finish(cx);
+        match &result {
+            Ok(()) => {
+                let _ = cx.update(|cx| {
+                    super::configops::record_loaded_config(cx);
+                    cx.spawn(async move |cx| {
+                        let result = backend::service_wait_api_ready(endpoint.url.clone(), endpoint.secret.clone()).await;
+                        let _ = cx.update(|cx| {
+                            let svc = entity(cx).read(cx);
+                            if svc.action_id != id || !svc.running() || super::clash::Endpoint::current(cx) != endpoint {
+                                return;
+                            }
+                            match result {
+                                Ok(version) => {
+                                    crate::shell::set_core_version(version.clone(), cx);
+                                    super::toast::info(cx, format!("核心已启动，API 已连接 · {version}"));
+                                }
+                                Err(e) => super::toast::error_for(cx, e, 6000),
+                            }
+                        });
+                    }).detach();
+                });
+            }
+            Err(error) if error != START_CANCELLED => record_action_error(error, cx),
+            Err(_) => {}
+        }
+        result
+    })
 }
 
 pub fn stop_core(cx: &mut App) -> Task<Result<(), String>> {
-    if !begin(cx, Busy::Stopping) {
-        return Task::ready(Ok(()));
+    if begin(cx, Busy::Stopping).is_none() {
+        return Task::ready(Err("核心正在执行其他操作，请稍候。".into()));
     }
     cx.spawn(async move |cx| {
-        let r = backend::service_stop().await;
+        let result = backend::service_stop().await;
         finish(cx);
-        r
+        result
     })
+}
+
+/// Ignore a late click if the core has already finished starting.
+pub fn cancel_start(cx: &mut App) {
+    if entity(cx).read(cx).can_cancel_start() {
+        let task = stop_core(cx);
+        cx.spawn(async move |cx| {
+            match task.await {
+                Ok(()) => cx.update(|cx| super::toast::info(cx, START_CANCELLED)),
+                Err(e) if !super::clash::is_elevation_cancelled(&e) => {
+                    cx.update(|cx| super::toast::error_for(cx, format!("取消启动失败：{e}"), 6000));
+                }
+                Err(_) => {}
+            }
+        }).detach();
+    }
 }
 
 /// Toggle used by the titlebar / tray: running → stop, stopped → start.
 /// Shows a toast on failure (unless the UAC prompt was cancelled).
 pub fn toggle_with_toast(cx: &mut App) {
-    let running = entity(cx).read(cx).running();
-    let task = if running { stop_core(cx) } else { start_core(cx) };
+    if entity(cx).read(cx).can_cancel_start() {
+        return cancel_start(cx);
+    }
+    let task = if entity(cx).read(cx).running() {
+        stop_core(cx)
+    } else {
+        start_core(cx)
+    };
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
-            if !super::clash::is_elevation_cancelled(&e) {
+            if e != START_CANCELLED && !super::clash::is_elevation_cancelled(&e) {
                 let _ = cx.update(|cx| super::toast::error_for(cx, format!("服务操作失败: {e}"), 6000));
             }
         }
@@ -411,7 +454,7 @@ pub fn start_with_toast(cx: &mut App) {
     let task = start_core(cx);
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
-            if !super::clash::is_elevation_cancelled(&e) {
+            if e != START_CANCELLED && !super::clash::is_elevation_cancelled(&e) {
                 let _ = cx.update(|cx| super::toast::error_for(cx, format!("启动服务失败: {e}"), 6000));
             }
         }
@@ -423,7 +466,7 @@ pub fn restart_with_toast(cx: &mut App) {
     let task = restart_core(cx);
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
-            if !super::clash::is_elevation_cancelled(&e) {
+            if e != START_CANCELLED && !super::clash::is_elevation_cancelled(&e) {
                 let _ = cx.update(|cx| super::toast::error_for(cx, format!("重启服务失败: {e}"), 6000));
             }
         }

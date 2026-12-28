@@ -513,7 +513,16 @@ impl TitleBar {
         let uptime = (!narrow && state == CoreState::Running && svc.busy.is_none())
             .then(|| svc.status.uptime_seconds)
             .flatten();
-        let tip: SharedString = if state == CoreState::Running { "点击停止核心".into() } else { "点击启动核心".into() };
+        let cancel = svc.can_cancel_start();
+        let tip: SharedString = if cancel {
+            svc.status.startup_progress.clone().unwrap_or_else(|| "点击取消启动".into()).into()
+        } else if state == CoreState::Running {
+            "点击停止核心".into()
+        } else if state == CoreState::NotInstalled {
+            "前往内核设置".into()
+        } else {
+            "点击启动核心".into()
+        };
         div()
             .id("tb-status")
             .occlude()
@@ -531,12 +540,18 @@ impl TitleBar {
             .hover(|s| s.bg(t.hover))
             .text_size(px(12.))
             .child(ui::dot(color, 7.))
-            .child(div().text_color(t.text).child(text))
+            .child(div().text_color(t.text).child(if cancel { "启动中 · 取消".into() } else { text }))
             .when_some(uptime, |d, u| {
                 d.child(div().font_family(MONO).text_color(t.faint).child(ui::fmt_clock(u)))
             })
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(|_, _, cx| service::toggle_with_toast(cx))
+            .on_click(move |_, _, cx| {
+                if cancel {
+                    service::cancel_start(cx);
+                } else {
+                    service::toggle_with_toast(cx);
+                }
+            })
     }
 
 
@@ -944,11 +959,13 @@ impl Sidebar {
     /// never crowd or overflow the mode badge past the sidebar edge; full version is in the tooltip.
     fn core_line(&self, cx: &App) -> impl IntoElement {
         let t = tk(cx);
-        let running = service::entity(cx).read(cx).running();
+        let svc = service::entity(cx).read(cx);
+        let running = svc.running();
         let full = self.version.read(cx).clone().filter(|_| running);
         let short: SharedString = match &full {
             Some(v) => short_version(v).into(),
             None if running => "…".into(),
+            None if matches!(svc.settled, CoreState::Starting | CoreState::Stopping) => svc.settled.text().into(),
             None => "未运行".into(),
         };
         let tip: SharedString = if cfg!(target_os = "macos") {

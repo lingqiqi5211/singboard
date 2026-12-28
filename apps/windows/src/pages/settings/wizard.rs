@@ -1,7 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext, Context, Entity, Focusable, FontWeight, ParentElement, Render, Styled, Window, div, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::input::InputState;
 
@@ -9,7 +10,7 @@ use crate::{
     backend,
     state::{
         appcfg::{self, ProfileType},
-        configops, modal, nav, toast,
+        configops, modal, nav, service, toast,
     },
     ui,
 };
@@ -136,6 +137,11 @@ impl Wizard {
                     .ok_or(if cfg!(windows) { "目录及子目录中未找到 sing-box.exe" } else { "目录及子目录中未找到 sing-box" })?;
                 let profile = match detected.config_path {
                     Some(path) if first_profile => {
+                        backend::core::config::validate_config(
+                            executable.clone(), path.clone(), Some(detected.base_dir.clone()),
+                        ).await.map_err(|error| {
+                            format!("config.json 校验失败，请修正文件或手动设置。\n{error}")
+                        })?;
                         let copy = backend::core::config::copy_to_running_config(
                             &context.data_dir,
                             path.clone(),
@@ -165,20 +171,30 @@ impl Wizard {
                                     cfg.add_profile("默认配置", ProfileType::Local, &source, 0);
                                 cfg.set_active_profile(&id);
                             }
-                            cfg.setup_completed = true;
+                            cfg.setup_completed = cfg.active_profile().is_some();
                         });
                         if changed {
                             configops::note_running_changed(cx, "首次设置已同步运行配置".into());
                         }
                         modal::close(cx, this.id);
-                        toast::info(
-                            cx,
-                            if found_profile {
-                                "设置完成，已导入默认配置"
+                        if !appcfg::with(cx, |cfg| cfg.active_profile().is_some()) {
+                            nav::go(cx, nav::Page::Config);
+                            toast::info_for(cx, if first_profile {
+                                "已保存内核路径。未找到 config.json，请导入配置或订阅并点「设为当前」。"
                             } else {
-                                "设置完成"
-                            },
-                        );
+                                "已保存内核路径。请选择一份配置并点「设为当前」。"
+                            }, 8000);
+                        } else {
+                            nav::go_anchor(cx, nav::Page::Settings, Some("core"));
+                            let next = match service::status(cx).state {
+                                service::CoreState::NotInstalled => "请先安装 Windows 服务，再点击「启动」。",
+                                service::CoreState::Running => "核心已在运行。",
+                                service::CoreState::Stopped => "点击「启动」运行核心。",
+                                _ => "请在「内核与服务」查看启动状态。",
+                            };
+                            let saved = if found_profile { "已校验并导入 config.json。" } else { "已保存设置。" };
+                            toast::info_for(cx, format!("{saved}{next}"), 7000);
+                        }
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -193,8 +209,12 @@ impl Render for Wizard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let busy = self.pending || self.picking;
         ui::col()
-            .p(px(20.))
-            .gap(px(14.))
+            .id("setup-scroll")
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(18.))
+            .gap(px(10.))
             .child(
                 ui::col()
                     .gap(px(4.))
@@ -205,7 +225,11 @@ impl Render for Wizard {
                             .child("首次设置"),
                     )
                     .child(description_text(
-                        "选择 sing-box 工作目录，面板会自动查找核心和本地配置。",
+                        if cfg!(windows) {
+                            "选择含 sing-box.exe 的目录。面板会校验并导入 config.json，也可以稍后导入订阅。首次启动前需安装 Windows 服务。"
+                        } else {
+                            "选择含 sing-box 的目录。面板会校验并导入 config.json，也可以稍后导入订阅。"
+                        },
                         cx,
                     )),
             )
@@ -225,12 +249,13 @@ impl Render for Wizard {
             )
             .child(field("Clash API 地址", &self.url, busy, cx))
             .child(field("访问密钥", &self.secret, busy, cx))
+            .child(description_text("地址和密钥应与配置中 experimental.clash_api 的设置一致。", cx))
             .when_some(self.error.as_ref(), |d, error| {
                 d.child(
                     div()
                         .text_color(ui::tk(cx).err)
                         .text_size(px(13.))
-                        .child(error.clone()),
+                        .child(error.chars().take(500).collect::<String>()),
                 )
             })
             .child(

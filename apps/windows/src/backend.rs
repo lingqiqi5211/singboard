@@ -271,13 +271,6 @@ pub async fn service_set_autostart(enabled: bool, delay_seconds: u32) -> Result<
     }
 }
 
-pub async fn service_error_log() -> Result<String, String> {
-    #[cfg(windows)]
-    return call(|c| async move { core::service::error_log(&c).await }).await;
-    #[cfg(target_os = "macos")]
-    return call(|c| async move { core::macos::error_log(&c).await }).await;
-}
-
 // ---- config files ----
 
 pub async fn remote_config_path(profile_id: String) -> Result<String, String> {

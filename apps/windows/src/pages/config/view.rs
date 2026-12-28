@@ -667,6 +667,7 @@ fn pending_banner(message: String, cx: &gpui::App) -> Div {
                                 configops::clear_pending(cx);
                                 toast::info(cx, "核心已重启，新配置已生效");
                             }
+                            Err(error) if error == service::START_CANCELLED => {}
                             Err(error) if !crate::state::clash::is_elevation_cancelled(&error) => {
                                 toast::error_for(cx, format!("重启核心失败：{error}"), 8000)
                             }

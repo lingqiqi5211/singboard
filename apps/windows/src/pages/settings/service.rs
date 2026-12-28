@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use gpui::{
     App, Context, Div, Entity, IntoElement, ParentElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -9,7 +9,7 @@ use crate::{
     backend,
     state::{
         appcfg::{self, AppConfig},
-        clash, modal, mode,
+        clash, modal, mode, nav,
         service::{self, CoreState},
         toast,
     },
@@ -437,14 +437,13 @@ impl Settings {
             Action::Stop => Some(service::stop_core(cx)),
             _ => None,
         };
-        let endpoint = matches!(action, Action::Start | Action::Restart)
-            .then(|| clash::Endpoint::current(cx));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = if let Some(task) = service_task {
                 task.await
             } else if matches!(action, Action::Install) {
                 async {
+                    service::prepare_core_start(&cfg).await?;
                     let running = backend::running_config_path().await?;
                     backend::service_install(
                         cfg.singbox_path,
@@ -458,13 +457,6 @@ impl Settings {
             } else {
                 backend::service_uninstall().await
             };
-            let result = match (result, endpoint) {
-                (Ok(()), Some(endpoint)) => {
-                    cx.background_executor().timer(Duration::from_secs(3)).await;
-                    check_started(endpoint).await
-                }
-                (result, _) => result,
-            };
             let _ = this.update(cx, |this, cx| {
                 this.service.operation = None;
                 service::entity(cx).update(cx, |service, cx| service.refresh(cx));
@@ -473,8 +465,13 @@ impl Settings {
                         if matches!(action, Action::Install | Action::Uninstall) {
                             this.load_service_autostart(cx);
                         }
-                        toast::info(cx, format!("{}成功", action.label()));
+                        if matches!(action, Action::Install) {
+                            toast::info(cx, "服务已安装，点击「启动」运行核心。");
+                        } else if !matches!(action, Action::Start | Action::Restart) {
+                            toast::info(cx, format!("{}成功", action.label()));
+                        }
                     }
+                    Err(error) if error == service::START_CANCELLED => {}
                     Err(error) => {
                         if !clash::is_elevation_cancelled(&error) {
                             this.service.action_error = Some(error.clone());
@@ -491,6 +488,7 @@ impl Settings {
     pub(super) fn render_service(&self, cfg: &AppConfig, cx: &mut Context<Self>) -> Div {
         let status = service::status(cx);
         let running = status.state == CoreState::Running;
+        let can_cancel = service::entity(cx).read(cx).can_cancel_start();
         let installed = !matches!(status.state, CoreState::NotInstalled | CoreState::Unknown);
         let busy = self.service.operation.is_some()
             || service::entity(cx).read(cx).busy.is_some()
@@ -616,7 +614,11 @@ impl Settings {
                             cx,
                         ))
                     })
-                    .when(!running, |d| {
+                    .when(can_cancel, |d| {
+                        d.child(ui::btn("cancel-core-start").label("取消启动")
+                            .on_click(|_, _, cx| service::cancel_start(cx)))
+                    })
+                    .when(!running && !can_cancel, |d| {
                         d.child(action(
                             "start-core",
                             Action::Start,
@@ -627,10 +629,28 @@ impl Settings {
                         ))
                     }),
             )
+            .when(!running && !busy && !paths_dirty, |d| {
+                if cfg.singbox_path.trim().is_empty() || cfg.working_dir.trim().is_empty() {
+                    d.child(setting("准备内核", "选择包含 sing-box 的工作目录。",
+                        ui::btn("setup-core").label("打开向导")
+                            .on_click(|_, window, cx| super::wizard::open(window, cx)), cx))
+                } else if cfg.active_profile().is_none() {
+                    d.child(setting("选择配置", "可导入文件或订阅并点「设为当前」。未选时沿用已有运行配置。",
+                        ui::btn("setup-profile").label("前往配置")
+                            .on_click(|_, _, cx| nav::go(cx, nav::Page::Config)), cx))
+                } else if status.state == CoreState::NotInstalled {
+                    d.child(description_text("请先点击「安装服务」并确认系统授权，安装完成后再启动核心。", cx))
+                } else {
+                    d
+                }
+            })
+            .when_some(status.startup_progress, |d, progress| {
+                d.child(description_text(progress, cx))
+            })
             .when_some(self.service.operation, |d, operation| {
                 d.child(description_text(format!("{operation}…"), cx))
             })
-            .when_some(self.service.action_error.as_ref(), |d, error| {
+            .when_some(self.service.action_error.as_ref().or(status.last_error.as_ref()), |d, error| {
                 d.child(
                     div()
                         .text_size(px(13.))
@@ -870,27 +890,5 @@ pub(super) fn open_folder(cx: &mut App, path: &Path) {
     let result = std::process::Command::new(cmd).arg(path).spawn();
     if let Err(error) = result {
         toast::error(cx, format!("打开目录失败：{error}"));
-    }
-}
-
-async fn check_started(endpoint: clash::Endpoint) -> Result<(), String> {
-    if backend::service_status().await?.state == CoreState::Running {
-        return clash::configs(endpoint).await.map(|_| ()).map_err(|error| {
-            format!(
-                "{}，但 Clash API 连接失败：{}",
-                if cfg!(target_os = "macos") { "核心已运行" } else { "核心服务已运行" },
-                error.reason()
-            )
-        });
-    }
-    let log = backend::service_error_log().await.unwrap_or_default();
-    if log.trim().is_empty() {
-        Err(if cfg!(target_os = "macos") {
-            "核心启动后异常退出，请检查配置文件。".to_string()
-        } else {
-            "服务启动后异常退出，请检查配置文件。".to_string()
-        })
-    } else {
-        Err(log)
     }
 }

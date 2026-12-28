@@ -18,17 +18,9 @@ pub fn service_notice(id: &'static str, what: &str, state: CoreState, cx: &App) 
     let failure = service.failure.as_ref().map(|(_, detail)| detail.clone());
     let busy_state = service.busy;
     let busy = busy_state.is_some();
+    let progress = || service.status.startup_progress.clone()
+        .unwrap_or_else(|| format!("核心启动后会自动显示{what}。"));
     let (title, detail, action): (&str, String, Option<bool>) = match (busy_state, state) {
-        (Some(Busy::Restarting), _) => (
-            "正在重启 sing-box…",
-            format!("核心启动后会自动显示{what}。"),
-            None,
-        ),
-        (Some(Busy::Starting), _) | (_, CoreState::Starting) => (
-            "正在启动 sing-box…",
-            format!("核心启动后会自动显示{what}。"),
-            None,
-        ),
         (Some(Busy::Stopping), _) | (_, CoreState::Stopping) => (
             "正在停止 sing-box…",
             if cfg!(target_os = "macos") {
@@ -38,6 +30,8 @@ pub fn service_notice(id: &'static str, what: &str, state: CoreState, cx: &App) 
             },
             None,
         ),
+        (Some(Busy::Restarting), _) => ("正在重启 sing-box…", progress(), None),
+        (Some(Busy::Starting), _) | (_, CoreState::Starting) => ("正在启动 sing-box…", progress(), None),
         (_, CoreState::Stopped) if failure.is_some() => (
             "sing-box 启动失败",
             format!("{}\n修复后重新启动即可查看{what}。", failure.unwrap_or_default()),
@@ -55,7 +49,12 @@ pub fn service_notice(id: &'static str, what: &str, state: CoreState, cx: &App) 
         ),
         _ => ("无法获取核心状态", "可以在设置中查看核心状态和错误日志。".into(), Some(false)),
     };
-    ui::empty_state("power", title, Some(detail.into()), cx).when_some(action, |d, start| {
+    ui::empty_state("power", title, Some(detail.into()), cx)
+        .when(service.can_cancel_start(), |d| {
+            d.child(ui::btn((id, 2usize)).label("取消启动").small()
+                .on_click(|_, _, cx| service::cancel_start(cx)))
+        })
+        .when_some(action, |d, start| {
         d.child(if start {
             ui::btn((id, 0usize))
                 .label(if cfg!(target_os = "macos") { "启动核心" } else { "启动服务" })
@@ -68,7 +67,7 @@ pub fn service_notice(id: &'static str, what: &str, state: CoreState, cx: &App) 
             ui::btn((id, 1usize))
                 .label("前往设置")
                 .small()
-                .on_click(|_, _, cx| nav::go(cx, Page::Settings))
+                .on_click(|_, _, cx| nav::go_anchor(cx, Page::Settings, Some("core")))
                 .into_any_element()
         })
     })
