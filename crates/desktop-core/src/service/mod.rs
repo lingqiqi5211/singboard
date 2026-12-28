@@ -1,6 +1,8 @@
 pub mod component;
 pub mod elevation;
 pub mod helper;
+mod install;
+mod managed;
 pub mod protected;
 pub mod runtime;
 pub mod scm;
@@ -60,6 +62,7 @@ pub async fn status(ctx: &CoreContext) -> Result<ServiceStatus, String> {
                             uptime_seconds: None,
                             exit_code: 0,
                             last_error: None,
+                            startup_progress: None,
                         },
                         CoreLifecycleState::Starting => ServiceStatus {
                             state: "starting".into(),
@@ -67,6 +70,7 @@ pub async fn status(ctx: &CoreContext) -> Result<ServiceStatus, String> {
                             uptime_seconds: None,
                             exit_code: 0,
                             last_error: None,
+                            startup_progress: live.last_startup_warning,
                         },
                         CoreLifecycleState::Running => ServiceStatus {
                             state: "running".into(),
@@ -74,6 +78,7 @@ pub async fn status(ctx: &CoreContext) -> Result<ServiceStatus, String> {
                             uptime_seconds: live.uptime_seconds,
                             exit_code: 0,
                             last_error: None,
+                            startup_progress: None,
                         },
                         CoreLifecycleState::Stopping => ServiceStatus {
                             state: "stopping".into(),
@@ -81,6 +86,7 @@ pub async fn status(ctx: &CoreContext) -> Result<ServiceStatus, String> {
                             uptime_seconds: live.uptime_seconds,
                             exit_code: 0,
                             last_error: None,
+                            startup_progress: None,
                         },
                         CoreLifecycleState::Failed => {
                             let err = live
@@ -94,6 +100,7 @@ pub async fn status(ctx: &CoreContext) -> Result<ServiceStatus, String> {
                                 uptime_seconds: None,
                                 exit_code: 1,
                                 last_error: Some(err),
+                                startup_progress: None,
                             }
                         }
                     });
@@ -392,6 +399,7 @@ mod tests {
             uptime_seconds: None,
             exit_code,
             last_error: None,
+            startup_progress: None,
         };
         assert_eq!(failed_exit_code(&status("stopped", 1)), Some(1));
         assert_eq!(failed_exit_code(&status("stopped", 0)), None);

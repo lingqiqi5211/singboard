@@ -383,11 +383,7 @@ impl Settings {
                     source.path.clone(),
                 )
                 .await?;
-                let cache = core::binary::get_file_hash(source.path)
-                    .await
-                    .ok()
-                    .map(|hash| (release.asset_digest, hash));
-                Ok::<_, String>((updated, cache))
+                Ok::<_, String>((updated, release.asset_digest))
             })
             .await;
             drop(progress);
@@ -396,9 +392,10 @@ impl Settings {
                 this.updates.core_progress = None;
                 service::entity(cx).update(cx, |service, cx| service.refresh(cx));
                 match result {
-                    Ok((result, cache)) => {
-                        if let Some(cache) = cache {
-                            prefs::set_ui(cx, CORE_HASH_CACHE, cache);
+                    Ok((result, digest)) => {
+                        prefs::set_ui(cx, CORE_HASH_CACHE, (digest, result.executable_hash));
+                        for warning in result.warnings {
+                            toast::error_for(cx, warning, 8000);
                         }
                         toast::info(
                             cx,

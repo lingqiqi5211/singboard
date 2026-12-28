@@ -386,6 +386,7 @@ pub async fn perform_core_update(
     }
 
     let version = probe_core_version(&staged_bin).await.map_err(cleanup)?;
+    let executable_hash = sha256_file(&staged_bin).map_err(cleanup)?;
 
     let prev_status = crate::macos::status(ctx).await.ok();
     let restart_config = prev_status
@@ -427,5 +428,5 @@ pub async fn perform_core_update(
     }
 
     let _ = std::fs::remove_dir_all(&staging);
-    Ok(CoreUpdateResult { version, restarted })
+    Ok(CoreUpdateResult { version, restarted, warnings: Vec::new(), executable_hash })
 }

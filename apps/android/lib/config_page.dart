@@ -62,7 +62,7 @@ class ConfigPage extends StatefulWidget {
 class _ConfigPageState extends State<ConfigPage> {
   String directory = '', message = '';
   bool busy = false;
-  double _scrollProgress = 0.0;
+  final _scrollProgress = ValueNotifier<double>(0.0);
   List<ConfigData> profiles = [];
 
   @override
@@ -71,6 +71,12 @@ class _ConfigPageState extends State<ConfigPage> {
     run(() async {
       directory = await configDirectory();
     });
+  }
+
+  @override
+  void dispose() {
+    _scrollProgress.dispose();
+    super.dispose();
   }
 
   Future<void> run(Future<void> Function() operation) async {
@@ -203,13 +209,14 @@ class _ConfigPageState extends State<ConfigPage> {
     );
     if (save != true || !mounted) return;
     await run(() async {
-      await configRequest(directory, profile == null ? 'add' : 'update', {
+      final result = await configRequest(directory, profile == null ? 'add' : 'update', {
         'name': name,
         'url': url,
         'hours': int.parse(hours),
         if (profile != null) 'id': profile['id'],
       });
       message = profile == null ? '已添加远程配置「$name」' : '已保存「$name」';
+      if (result['syntaxOnly'] == true) message += '，仅检查了 JSONC 语法，安装核心后请再次校验';
     });
   }
 
@@ -273,8 +280,27 @@ class _ConfigPageState extends State<ConfigPage> {
         case 'edit':
           await openEditor('profile', id: id, title: name);
         case 'refresh':
-          final changed = await configRequest(directory, 'refresh', {'id': id});
+          final preview = await configRequest(directory, 'preview', {'id': id});
+          var changed = preview['changed'] == true;
+          if (preview['ticket'] case final String ticket) {
+            var apply = false;
+            try {
+              apply = mounted && await _confirm(
+                context,
+                '更新「$name」',
+                preview['diff'] as String,
+                '确认更新',
+              );
+            } finally {
+              changed = await configRequest(directory, 'finish_preview', {
+                'ticket': ticket,
+                'apply': apply,
+              }) == true;
+            }
+            if (!apply) return;
+          }
           message = changed == true ? '远程配置「$name」有新内容，已更新' : '远程配置「$name」已是最新';
+          if (preview['syntaxOnly'] == true) message += '，仅检查了 JSONC 语法，安装核心后请再次校验';
         case 'remove':
           await configRequest(directory, 'remove', {'id': id});
           message = '已删除「$name」';
@@ -322,64 +348,38 @@ class _ConfigPageState extends State<ConfigPage> {
     return GlassBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Column(
+        body: Stack(
           children: [
-            GlassSubpageHeader(
-              title: '配置',
-              scrollProgress: _scrollProgress,
-              trailing: Tooltip(
-                message: '添加远程配置',
-                child: Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: busy ? null : () => editSubscription(),
-                    child: Container(
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      decoration: GlassSubpageHeader.pillDecoration(c, scope),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          PanelIcon('plus', size: 15, color: c.ink),
-                          const SizedBox(width: 4),
-                          Text(
-                            '订阅',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: c.ink,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Expanded(
+            Positioned.fill(
               child: NotificationListener<ScrollNotification>(
                 onNotification: (event) {
                   if (event.metrics.axis == Axis.vertical && event.depth == 0) {
                     final raw = ((event.metrics.pixels - event.metrics.minScrollExtent) / 32.0)
                         .clamp(0.0, 1.0);
                     final next = raw * raw * (3.0 - 2.0 * raw);
-                    if ((_scrollProgress - next).abs() > 0.015 ||
-                        (next == 0 && _scrollProgress != 0) ||
-                        (next == 1 && _scrollProgress != 1)) {
-                      setState(() => _scrollProgress = next);
+                    final cur = _scrollProgress.value;
+                    if ((cur - next).abs() > 0.015 ||
+                        (next == 0 && cur != 0) ||
+                        (next == 1 && cur != 1)) {
+                      _scrollProgress.value = next;
                     }
                   }
                   return false;
                 },
-                child: ListView(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    8,
-                    16,
-                    MediaQuery.paddingOf(context).bottom + 28,
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _scrollProgress,
+                  builder: (ctx, progress, child) => GlassTopScrollEdge(
+                    progress: progress,
+                    topInset: MediaQuery.paddingOf(ctx).top,
+                    child: child!,
                   ),
+                  child: ListView(
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      GlassSubpageHeader.totalHeight(context) + 8,
+                      16,
+                      MediaQuery.paddingOf(context).bottom + 28,
+                    ),
             children: [
               Row(
                 children: [
@@ -536,21 +536,20 @@ class _ConfigPageState extends State<ConfigPage> {
                             const SizedBox(width: 8),
                             GestureDetector(
                               onTap: busy ? null : () => act('apply', p),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 11,
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: c.fill,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  '应用到核心',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.selectionInk,
+                              child: GlassControl(
+                                radius: 999,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 4,
+                                  ),
+                                  child: Text(
+                                    '应用到核心',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.ink,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -617,6 +616,45 @@ class _ConfigPageState extends State<ConfigPage> {
                 ),
             ],
           ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: GlassSubpageHeader(
+                title: '配置',
+                trailing: Tooltip(
+                  message: '添加远程配置',
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: busy ? null : () => editSubscription(),
+                      child: Container(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: GlassSubpageHeader.pillDecoration(c, scope),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            PanelIcon('plus', size: 15, color: c.ink),
+                            const SizedBox(width: 4),
+                            Text(
+                              '订阅',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: c.ink,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           ],

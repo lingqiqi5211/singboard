@@ -149,6 +149,7 @@ pub async fn service_status() -> Result<ServiceStatus, String> {
         memory_bytes: None,
         exit_code,
         last_error: s.last_error,
+        startup_progress: s.startup_progress,
     })
 }
 
@@ -163,6 +164,7 @@ pub async fn service_status() -> Result<ServiceStatus, String> {
         memory_bytes: None,
         exit_code: core::macos::failed_exit_code(&s),
         last_error: None,
+        startup_progress: None,
     })
 }
 

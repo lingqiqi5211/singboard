@@ -504,6 +504,7 @@ pub fn run_apply_update(
                 source: source.to_path_buf(),
                 target: target.to_path_buf(),
                 hash,
+                expected: crate::service::helper::sha256_file(target)?,
             },
             data_dir.to_path_buf(),
             sid,

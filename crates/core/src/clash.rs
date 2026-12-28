@@ -84,7 +84,7 @@ pub enum Command {
     },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub name: String,
     pub kind: String,
@@ -95,7 +95,7 @@ pub struct Node {
     pub xudp: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub name: String,
     pub kind: String,
@@ -170,6 +170,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_group_reuses_results_and_only_probes_missing_nodes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for (path, body) in [
+                    ("/group/auto/delay", r#"{"a":11,"b":22}"#),
+                    ("/proxies/c/delay", r#"{"delay":33}"#),
+                ] {
+                    let (mut conn, _) = listener.accept().await.unwrap();
+                    let mut bytes = [0; 4096];
+                    let n = conn.read(&mut bytes).await.unwrap();
+                    assert!(String::from_utf8_lossy(&bytes[..n]).starts_with(&format!("GET {path}?")));
+                    let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    conn.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let api = Clash::new(&base, "").unwrap();
+            let mut results = api.test_group_nodes(
+                "auto".into(), vec!["a".into(), "b".into(), "c".into()], String::new(), false, 2,
+            );
+            let mut delays = Vec::new();
+            while let Some(result) = results.recv().await {
+                delays.push((result.name, result.delay));
+            }
+            assert_eq!(delays, [("a".into(), 11), ("b".into(), 22), ("c".into(), 33)]);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
     fn selector_order_and_history_follow_the_core() {
         let result = groups(json!({"proxies":{
             "A":{"all":["direct"],"type":"Selector","now":"direct"},
@@ -187,6 +219,40 @@ mod tests {
             (rows[1].nodes[0].kind.as_str(), rows[1].nodes[0].delay),
             ("Direct", Some(27))
         );
+    }
+
+    #[tokio::test]
+    async fn same_tag_provider_update_refreshes_rule_matches() {
+        use crate::commands::srs::srs_match_provider;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let save = |value: &str| {
+            let config_data = json!({"route":{"rule_set":[{"tag":"example","type":"inline","rules":[{"domain":[value]}]}]}});
+            std::fs::write(&config, config_data.to_string()).unwrap();
+        };
+        let matches = || srs_match_provider(
+            dir.path().to_string_lossy().into_owned(),
+            config.to_string_lossy().into_owned(),
+            String::new(), "example".into(), "new.test".into(),
+        ).unwrap();
+        save("old.test");
+        assert!(!matches());
+        save("new.test");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Clash::new(&format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&stream).lines();
+            assert!(request.next().unwrap().unwrap().starts_with("PUT /providers/rules/example "));
+            while !request.next().unwrap().unwrap().is_empty() {}
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        api.execute(Command::UpdateRuleProvider { name: "example".into() }).await.unwrap();
+        server.join().unwrap();
+        assert!(matches());
     }
 
     #[test]
@@ -471,6 +537,9 @@ impl Clash {
                 data["message"].as_str().unwrap_or("核心拒绝了请求")
             ));
         }
+        if matches!(command, UpdateRuleProvider { .. }) {
+            crate::commands::srs::provider_updated();
+        }
         let value = if bytes.is_empty() {
             Value::Null
         } else {
@@ -481,6 +550,49 @@ impl Clash {
         } else {
             Ok(value)
         }
+    }
+
+    pub fn test_group_nodes(
+        &self,
+        group: String,
+        nodes: Vec<String>,
+        url: String,
+        ipv6: bool,
+        concurrency: usize,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<DelayResult> {
+        let api = self.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::runtime().spawn(async move {
+            let data = tokio::select! {
+                _ = tx.closed() => return,
+                result = api.execute(Command::GroupDelay { name: group, url: url.clone(), ipv6 }) =>
+                    result.unwrap_or_default(),
+            };
+            let latencies = data.get("latencies").unwrap_or(&data);
+            let mut missing = Vec::new();
+            for name in nodes {
+                let v6 = data["ipv6"][&name].as_u64().map(|n| n > 0);
+                match latencies[&name].as_u64() {
+                    Some(delay) if !ipv6 || v6.is_some() => {
+                        if tx.send(DelayResult { name, delay, ipv6: v6 }).is_err() {
+                            return;
+                        }
+                    }
+                    _ => missing.push(name),
+                }
+            }
+            let mut rest = api.test_nodes(missing, url, ipv6, concurrency);
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    next = rest.recv() => match next {
+                        Some(result) => { if tx.send(result).is_err() { break; } }
+                        None => break,
+                    }
+                }
+            }
+        });
+        rx
     }
 
     pub fn test_nodes(
@@ -513,13 +625,14 @@ impl Clash {
                     let Some(name) = next else {
                         break;
                     };
-                    let result = api
-                        .execute(Command::Delay {
+                    let result = tokio::select! {
+                        _ = tx.closed() => break,
+                        result = api.execute(Command::Delay {
                             name: name.clone(),
                             url: url.clone(),
                             ipv6,
-                        })
-                        .await;
+                        }) => result,
+                    };
                     let (delay, v6) = match result {
                         Ok(data) => (data["delay"].as_u64().unwrap_or(0), data["ipv6"].as_bool()),
                         Err(_) => (0, if ipv6 { Some(false) } else { None }),

@@ -17,6 +17,7 @@ class SettingsPage extends StatefulWidget {
   final String endpoint;
   final TailscaleController? tailscale;
   final bool clashConnected;
+  final String apiLabel;
   final String rootStatus;
   final bool rootRunning;
   final bool probing;
@@ -30,7 +31,7 @@ class SettingsPage extends StatefulWidget {
   final Future<void> Function(String mode) onSetMode;
   final Future<void> Function() onProbeRoot;
   final Future<void> Function(String action, String label) onRootAction;
-  final Future<void> Function([int initial]) onOpenTools;
+  final ValueChanged<CoreUpdateOutcome> onCoreUpdate;
   final ValueChanged<ThemeMode> onThemeChanged;
   final ValueChanged<double> onFontScaleChanged;
   final ValueChanged<double> onTintChanged;
@@ -43,6 +44,7 @@ class SettingsPage extends StatefulWidget {
     required this.endpoint,
     this.tailscale,
     this.clashConnected = false,
+    this.apiLabel = 'API 未连接',
     required this.rootStatus,
     required this.rootRunning,
     required this.probing,
@@ -56,7 +58,7 @@ class SettingsPage extends StatefulWidget {
     required this.onSetMode,
     required this.onProbeRoot,
     required this.onRootAction,
-    required this.onOpenTools,
+    required this.onCoreUpdate,
     required this.onThemeChanged,
     required this.onFontScaleChanged,
     required this.onTintChanged,
@@ -88,7 +90,7 @@ class _SettingsPageState extends State<SettingsPage>
   late double _tint = widget.glassTint;
   late double _fontScale = widget.fontScale;
   final _scrollCtrl = ScrollController();
-  double _scrollProgress = 0.0;
+  final _scrollProgress = ValueNotifier<double>(0.0);
   final _fontSliderKey = GlobalKey();
   final _fontSliderLink = LayerLink();
   OverlayEntry? _fontPreviewEntry;
@@ -117,6 +119,7 @@ class _SettingsPageState extends State<SettingsPage>
   Map<String, dynamic>? _dnsAnswer;
   bool _showDnsHistory = false;
   bool? _newApi, _boot;
+  bool _bootPaused = false;
   String _protocol = 'http';
   String _serviceProtocol = 'http';
 
@@ -124,10 +127,11 @@ class _SettingsPageState extends State<SettingsPage>
     if (!_scrollCtrl.hasClients) return;
     final raw = (_scrollCtrl.offset / 32.0).clamp(0.0, 1.0);
     final next = raw * raw * (3.0 - 2.0 * raw);
-    if ((_scrollProgress - next).abs() > 0.015 ||
-        (next == 0 && _scrollProgress != 0) ||
-        (next == 1 && _scrollProgress != 1)) {
-      setState(() => _scrollProgress = next);
+    final cur = _scrollProgress.value;
+    if ((cur - next).abs() > 0.015 ||
+        (next == 0 && cur != 0) ||
+        (next == 1 && cur != 1)) {
+      _scrollProgress.value = next;
     }
   }
 
@@ -171,9 +175,12 @@ class _SettingsPageState extends State<SettingsPage>
         widget.preferences['activeClashApiId']) {
       _newApi = null;
     }
-    if (old.preferences['nativeRootEnabled'] !=
-        widget.preferences['nativeRootEnabled']) {
+    if (old.preferences['nativeRootEnabled'] != widget.preferences['nativeRootEnabled'] ||
+        old.preferences['rootInstallPending'] != widget.preferences['rootInstallPending'] ||
+        old.preferences['workingDir'] != widget.preferences['workingDir'] ||
+        old.preferences['singboxPath'] != widget.preferences['singboxPath']) {
       _boot = null;
+      _bootPaused = false;
       if (widget.preferences['nativeRootEnabled'] == true) _loadBoot();
     }
   }
@@ -184,6 +191,7 @@ class _SettingsPageState extends State<SettingsPage>
     _fontPreviewEntry = null;
     _fontPreviewAnim.dispose();
     _scrollCtrl.dispose();
+    _scrollProgress.dispose();
     for (final c in _inputs.values) {
       c.dispose();
     }
@@ -334,39 +342,41 @@ class _SettingsPageState extends State<SettingsPage>
     final disabled = onTap == null;
     final fg = disabled
         ? c.muted.withValues(alpha: 0.55)
-        : (danger ? c.error : c.primary);
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          color: ghost ? Colors.transparent : c.fill,
-          borderRadius: BorderRadius.circular(10),
-          border: ghost ? null : Border.all(color: c.hairline, width: 0.5),
-        ),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Opacity(
-              opacity: loading ? 0 : 1,
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: fg,
-                ),
+        : (danger ? c.dangerInk : c.ink);
+    final body = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Opacity(
+            opacity: loading ? 0 : 1,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+                color: fg,
               ),
             ),
-            if (loading)
-              SizedBox(
-                width: 15,
-                height: 15,
-                child: CircularProgressIndicator(strokeWidth: 2, color: fg),
-              ),
-          ],
-        ),
+          ),
+          if (loading)
+            SizedBox(
+              width: 15,
+              height: 15,
+              child: CircularProgressIndicator(strokeWidth: 2, color: fg),
+            ),
+        ],
       ),
+    );
+    return GestureDetector(
+      onTap: onTap,
+      child: ghost
+          ? body
+          : GlassControl(
+              radius: 999,
+              tint: danger ? c.dangerSoft : null,
+              child: body,
+            ),
     );
   }
 
@@ -491,7 +501,6 @@ class _SettingsPageState extends State<SettingsPage>
     ).animate(curved);
     _fontPreviewEntry = OverlayEntry(
       builder: (ctx) {
-        final c = SingboardColors.of(ctx);
         final mq = MediaQuery.of(ctx);
         final ratio = _fontScale / widget.fontScale.clamp(0.9, 1.4);
         final previewScaler = TextScaler.linear(
@@ -507,132 +516,134 @@ class _SettingsPageState extends State<SettingsPage>
             followerAnchor: Alignment.bottomCenter,
             offset: const Offset(0, -14),
             child: IgnorePointer(
-              child: FadeTransition(
-                opacity: curved,
-                child: SlideTransition(
-                  position: slide,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: c.surface,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: c.hairline),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: c.dark ? 0.42 : 0.16),
-                            blurRadius: 24,
-                            offset: const Offset(0, 8),
-                          ),
-                        ],
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                '字号预览',
-                                textScaler: TextScaler.noScaling,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: c.muted,
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: c.primarySoft,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  _fontScaleLabel(_fontScale),
+              child: AnimatedBuilder(
+                animation: curved,
+                builder: (_, child) {
+                  final opacity = curved.value.clamp(0.0, 1.0);
+                  if (opacity <= 0.001) {
+                    return const SizedBox.shrink();
+                  }
+                  return Opacity(
+                    opacity: opacity,
+                    child: SlideTransition(position: slide, child: child),
+                  );
+                },
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: GlassCard(
+                    popover: true,
+                    radius: 16,
+                    padding: const EdgeInsets.all(14),
+                    child: Builder(
+                      builder: (popoverCtx) {
+                        final c = SingboardColors.of(popoverCtx);
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  '字号预览',
                                   textScaler: TextScaler.noScaling,
                                   style: TextStyle(
                                     fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.selectionInk,
+                                    fontWeight: FontWeight.w500,
+                                    color: c.muted,
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          MediaQuery(
-                            data: mq.copyWith(textScaler: previewScaler),
-                            child: Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: c.fill,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Container(
-                                            width: 7,
-                                            height: 7,
-                                            decoration: BoxDecoration(
-                                              color: c.success,
-                                              shape: BoxShape.circle,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Text(
-                                            '香港节点 01',
-                                            style: TextStyle(
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w600,
-                                              color: c.ink,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      Text(
-                                        '42ms',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: c.muted,
-                                        ),
-                                      ),
-                                    ],
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
                                   ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    '概览 · 代理 · 连接 · 规则 · 设置',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: c.ink,
-                                    ),
+                                  decoration: BoxDecoration(
+                                    color: c.primarySoft,
+                                    borderRadius: BorderRadius.circular(999),
                                   ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '松开滑块后应用到整个界面',
+                                  child: Text(
+                                    _fontScaleLabel(_fontScale),
+                                    textScaler: TextScaler.noScaling,
                                     style: TextStyle(
                                       fontSize: 12,
-                                      color: c.muted,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.selectionInk,
                                     ),
                                   ),
-                                ],
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            MediaQuery(
+                              data: mq.copyWith(textScaler: previewScaler),
+                              child: Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: c.fill,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Container(
+                                              width: 7,
+                                              height: 7,
+                                              decoration: BoxDecoration(
+                                                color: c.success,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              '香港节点 01',
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w600,
+                                                color: c.ink,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        Text(
+                                          '42ms',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: c.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      '概览 · 代理 · 连接 · 规则 · 设置',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: c.ink,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '松开滑块后应用到整个界面',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: c.muted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ),
@@ -738,15 +749,23 @@ class _SettingsPageState extends State<SettingsPage>
     }
   }
 
+  int _bootGeneration = 0;
+
   Future<void> _loadBoot() async {
+    final epoch = ++_bootGeneration;
     try {
       final value = await configRequest(await configDirectory(), 'tool', {
         'action': 'root_boot_status',
         'values': <String, String>{},
       });
-      if (mounted) setState(() => _boot = value['text'] == 'on');
+      if (mounted && epoch == _bootGeneration && widget.preferences['nativeRootEnabled'] == true) {
+        setState(() {
+          _bootPaused = value['text'] == 'paused';
+          _boot = _bootPaused || value['text'] == 'on';
+        });
+      }
     } catch (e) {
-      if (mounted) {
+      if (mounted && epoch == _bootGeneration && widget.preferences['nativeRootEnabled'] == true) {
         setState(
           () => _messages['root'] = e is StateError ? e.message : e.toString(),
         );
@@ -1436,15 +1455,16 @@ class _SettingsPageState extends State<SettingsPage>
                           vertical: 5,
                         ),
                         decoration: BoxDecoration(
-                          color: c.primarySoft,
+                          color: c.fill,
                           borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: c.hairline, width: 0.6),
                         ),
                         child: Text(
                           '自动发现',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w500,
-                            color: c.selectionInk,
+                            color: c.ink,
                           ),
                         ),
                       ),
@@ -1532,15 +1552,16 @@ class _SettingsPageState extends State<SettingsPage>
                           vertical: 3,
                         ),
                         decoration: BoxDecoration(
-                          color: c.primarySoft,
+                          color: c.fill,
                           borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: c.hairline, width: 0.6),
                         ),
                         child: Text(
                           '从文件导入',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w500,
-                            color: c.selectionInk,
+                            color: c.ink,
                           ),
                         ),
                       ),
@@ -2081,6 +2102,12 @@ class _SettingsPageState extends State<SettingsPage>
     };
   }
 
+  void _coreResult(CoreUpdateOutcome outcome) {
+    if (!mounted) return;
+    setState(() => _messages['coreUpdate'] = outcome.text);
+    widget.onCoreUpdate(outcome);
+  }
+
   Future<void> _checkCore(Map<String, String> values) async {
     if (_busy.contains('coreUpdate')) return;
     setState(() {
@@ -2115,24 +2142,16 @@ class _SettingsPageState extends State<SettingsPage>
     if (!mounted) return;
     final text = reply['text'] as String? ?? '';
     if (reply['ticket'] case final String ticket) {
-      final lines = text.split('\n');
-      final summary = lines.isNotEmpty ? lines[0] : '';
-      final target = lines.length > 1 && lines[1].startsWith('更新目标：')
-          ? lines[1].substring('更新目标：'.length)
-          : '';
+      final summary = text.split('\n').first;
       setState(() => _messages['coreUpdate'] = '可用版本 $summary');
-      final updated = await showCoreUpdate(
+      await showCoreUpdate(
         context,
         dir: dir,
         summary: summary,
-        target: target,
         ticket: ticket,
         values: values,
+        onResult: _coreResult,
       );
-      if (updated != null && mounted) {
-        await widget.onReload();
-        if (mounted) setState(() => _messages['coreUpdate'] = updated);
-      }
     } else {
       setState(() => _messages['coreUpdate'] = text);
     }
@@ -2340,44 +2359,47 @@ class _SettingsPageState extends State<SettingsPage>
         .toList();
     final currentMode = config['mode'] as String? ?? '';
     final root = prefs['nativeRootEnabled'] == true;
-    final version = widget.summary['version']?.toString() ?? '';
+    final version = widget.summary['version']?.toString().trim() ?? '';
     final hasWallpaper = widget.wallpaperPath?.isNotEmpty == true;
     final start = _startPage(prefs);
     final work = prefs['workingDir'] as String? ?? '';
-    final isRunning = root ? widget.rootRunning : version.isNotEmpty;
+    final isRunning = root ? widget.rootRunning : widget.clashConnected;
     final dotColor = isRunning ? c.success : c.error;
     final haloColor = isRunning ? c.successSoft : c.dangerSoft;
 
     final viewPad = MediaQuery.viewPaddingOf(context);
     final bottomPad = MediaQuery.paddingOf(context).bottom;
+    Widget section(Widget child) => Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 760),
+        child: SizedBox(width: double.infinity, child: child),
+      ),
+    );
     return GlassBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Column(
+        body: Stack(
           children: [
-            GlassSubpageHeader(
-              title: '设置',
-              scrollProgress: _scrollProgress,
-              trailing: widget.headerTrailing,
-            ),
-            Expanded(
-              child: ListView(
-                controller: _scrollCtrl,
-                padding: EdgeInsets.fromLTRB(
-                  panelGutter(context) + viewPad.left,
-                  8,
-                  panelGutter(context) + viewPad.right,
-                  28 + bottomPad,
+            Positioned.fill(
+              child: ValueListenableBuilder<double>(
+                valueListenable: _scrollProgress,
+                builder: (ctx, progress, child) => GlassTopScrollEdge(
+                  progress: progress,
+                  topInset: MediaQuery.paddingOf(ctx).top,
+                  child: child!,
                 ),
-                children: [
-                  Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 760),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          const SettingsSectionHeader('核心与服务', first: true),
-                _card([
+                child: ListView(
+                  controller: _scrollCtrl,
+                  padding: EdgeInsets.fromLTRB(
+                    panelGutter(context) + viewPad.left,
+                    GlassSubpageHeader.totalHeight(context) + 8,
+                    panelGutter(context) + viewPad.right,
+                    28 + bottomPad,
+                  ),
+                  children: [
+                    section(const SettingsSectionHeader('核心与服务', first: true)),
+                    section(_card([
                   SettingsRow(
                     title: 'Root 管理本机核心',
                     subtitle:
@@ -2434,8 +2456,8 @@ class _SettingsPageState extends State<SettingsPage>
                                 children: [
                                   Text(
                                     root
-                                        ? widget.rootStatus
-                                        : (version.isEmpty ? '未连接' : '已连接'),
+                                        ? '${widget.rootStatus} · ${widget.apiLabel}'
+                                        : widget.apiLabel,
                                     style: TextStyle(
                                       fontSize: 14,
                                       fontWeight: FontWeight.w600,
@@ -2445,7 +2467,11 @@ class _SettingsPageState extends State<SettingsPage>
                                   Text(
                                     version.isEmpty
                                         ? '未检测'
-                                        : 'sing-box $version',
+                                        : (version.toLowerCase().startsWith(
+                                                'sing-box',
+                                              )
+                                              ? version
+                                              : 'sing-box $version'),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
@@ -2561,7 +2587,9 @@ class _SettingsPageState extends State<SettingsPage>
                     ),
                     SettingsRow(
                       title: '开机自启动',
-                      subtitle: '通过 /data/adb/service.d 在开机完成后启动核心。',
+                      subtitle: _bootPaused
+                          ? '已暂停，完成新核心登记后恢复。关闭此开关可取消。'
+                          : '通过 /data/adb/service.d 在开机完成后启动核心。',
                       inline: true,
                       trailing: GlassToggle(
                         value: _boot == true,
@@ -2578,15 +2606,15 @@ class _SettingsPageState extends State<SettingsPage>
                     ),
                   ],
                   if (_messages.containsKey('root')) _note('root'),
-                ]),
-                const SettingsSectionHeader('API 设置'),
-                _backends(prefs),
-                const SettingsSectionHeader('网络测试'),
-                _network(prefs),
-                const SettingsSectionHeader('DNS 查询'),
-                _dns(),
-                const SettingsSectionHeader('应用'),
-                _card([
+                ])),
+                section(const SettingsSectionHeader('API 设置')),
+                section(_backends(prefs)),
+                section(const SettingsSectionHeader('网络测试')),
+                section(_network(prefs)),
+                section(const SettingsSectionHeader('DNS 查询')),
+                section(_dns()),
+                section(const SettingsSectionHeader('应用')),
+                section(_card([
                   SettingsRow(
                     title: '界面主题',
                     trailing: GlassSegmented<ThemeMode>(
@@ -2775,13 +2803,16 @@ class _SettingsPageState extends State<SettingsPage>
                       ),
                     ),
                   ),
-                ]),
-                const SettingsSectionHeader('更新'),
-                if (root) ...[_coreUpdate(version), const SizedBox(height: 10)],
-                _panelUpdate(prefs),
+                ])),
+                section(const SettingsSectionHeader('更新')),
+                if (root) ...[
+                  section(_coreUpdate(isLocalEndpoint(widget.endpoint) ? version : '')),
+                  const SizedBox(height: 10),
+                ],
+                section(_panelUpdate(prefs)),
                 if (root) ...[
                   const SizedBox(height: 10),
-                  _card([
+                  section(_card([
                     SettingsRow(
                       title: '配置文件与订阅',
                       subtitle: '管理本地与远程 sing-box 配置档案。',
@@ -2794,14 +2825,20 @@ class _SettingsPageState extends State<SettingsPage>
                         ),
                       ),
                     ),
-                  ]),
+                  ])),
                 ],
-              ],
+                  ],
+                ),
+              ),
             ),
-          ),
-        ),
-      ],
-    ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: GlassSubpageHeader(
+                title: '设置',
+                trailing: widget.headerTrailing,
+              ),
             ),
           ],
         ),
@@ -2993,46 +3030,32 @@ class _SelectMenuRoute extends PopupRoute<String> {
     Animation<double> animation,
     Animation<double> secondaryAnimation,
   ) {
-    final c = SingboardColors.of(context);
     final layout = _layout(context);
     final baseStyle = Theme.of(context).textTheme.bodyMedium ?? const TextStyle();
     return RepaintBoundary(
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: layout.maxHeight),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: c.surface.withValues(alpha: c.dark ? 0.94 : 0.97),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: c.hairline, width: 0.6),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: c.dark ? 0.38 : 0.12),
-                blurRadius: 22,
-                offset: const Offset(0, 8),
-              ),
-              BoxShadow(
-                color: Colors.black.withValues(alpha: c.dark ? 0.20 : 0.05),
-                blurRadius: 4,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(13.5),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(5),
-              child: Material(
-                type: MaterialType.transparency,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final entry in options.entries)
-                      _buildOption(context, c, baseStyle, entry),
-                  ],
+        child: GlassCard(
+          popover: true,
+          radius: 14,
+          padding: const EdgeInsets.all(5),
+          child: Builder(
+            builder: (popoverCtx) {
+              final c = SingboardColors.of(popoverCtx);
+              return SingleChildScrollView(
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final entry in options.entries)
+                        _buildOption(popoverCtx, c, baseStyle, entry),
+                    ],
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ),
       ),
@@ -3056,6 +3079,12 @@ class _SelectMenuRoute extends PopupRoute<String> {
       child: InkWell(
         onTap: () => Navigator.of(context).pop(entry.key),
         borderRadius: BorderRadius.circular(9),
+        hoverColor: c.dark
+            ? Colors.white.withValues(alpha: 0.14)
+            : Colors.black.withValues(alpha: 0.09),
+        highlightColor: c.dark
+            ? Colors.white.withValues(alpha: 0.18)
+            : Colors.black.withValues(alpha: 0.12),
         child: SizedBox(
           height: 36,
           child: Padding(
@@ -3116,6 +3145,9 @@ class _SelectMenuRoute extends PopupRoute<String> {
               final opacity = closing
                   ? Curves.easeOut.transform(t)
                   : Curves.easeOut.transform((t / 0.6).clamp(0.0, 1.0).toDouble());
+              if (opacity <= 0.001) {
+                return const SizedBox.shrink();
+              }
               final scale = 0.94 + 0.06 * curved;
               final dy = shift * (1.0 - curved);
               return Opacity(

@@ -56,6 +56,8 @@ pub struct CoreUpdateInfo {
 pub struct CoreUpdateResult {
     pub version: String,
     pub restarted: bool,
+    pub warnings: Vec<String>,
+    pub executable_hash: String,
 }
 
 pub fn validate_panel_asset_url(

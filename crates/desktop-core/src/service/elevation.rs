@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use crate::{CoreContext, ProgressEvent, ProgressSink};
 use tokio::net::windows::named_pipe::ClientOptions;
-use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetProcessId, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
 
 use super::{helper, runtime, scm};
@@ -57,11 +58,18 @@ pub enum Operation {
         staging: PathBuf,
         target: PathBuf,
         files: Vec<(String, String)>,
+        stop_core: bool,
+    },
+    SyncCore {
+        service: String,
+        direction: runtime::CoreSync,
+        files: Vec<(String, String)>,
     },
     ReplacePanel {
         source: PathBuf,
         target: PathBuf,
         hash: String,
+        expected: String,
     },
 }
 
@@ -241,9 +249,10 @@ pub fn run_child(name: &str, parent_pid: u32, helper_exe: &'static [u8]) -> Resu
                     .map_err(io_error)?
                     .map_err(io_error)?;
             validate(&request)?;
+            helper::init_helper(helper_exe)?;
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let worker = tokio::task::spawn_blocking(move || {
-                let result = execute(request, helper_exe, |phase| {
+                let result = execute(request, |phase| {
                     let _ = sender.send(Message::Progress(phase.to_string()));
                 });
                 let _ = sender.send(Message::Finished(result));
@@ -320,28 +329,26 @@ fn validate(request: &Request) -> Result<(), String> {
             staging,
             target,
             files,
+            ..
         } => {
             absolute(staging)?;
             absolute(target)?;
-            if files.is_empty()
-                || files.iter().any(|(name, hash)| {
-                    !valid_asset_name(name)
-                        || hash.len() != 64
-                        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            {
-                return Err("无效的更新文件清单".into());
-            }
+            validate_files(files)?;
+            Some(service)
+        }
+        Operation::SyncCore { service, files, .. } => {
+            validate_files(files)?;
             Some(service)
         }
         Operation::ReplacePanel {
             source,
             target,
             hash,
+            expected,
         } => {
             absolute(source)?;
             absolute(target)?;
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if [hash, expected].iter().any(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
                 return Err("无效的面板校验值".into());
             }
             None
@@ -349,6 +356,19 @@ fn validate(request: &Request) -> Result<(), String> {
     };
     if service.is_some_and(|name| !valid_service(name)) {
         return Err("无效的服务名称".into());
+    }
+    Ok(())
+}
+
+fn validate_files(files: &[(String, String)]) -> Result<(), String> {
+    if files.is_empty()
+        || files.iter().any(|(name, hash)| {
+            !valid_asset_name(name)
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return Err("无效的更新文件清单".into());
     }
     Ok(())
 }
@@ -362,7 +382,39 @@ fn valid_asset_name(name: &str) -> bool {
             || name.to_ascii_lowercase().ends_with(".dll"))
 }
 
-fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Result<Value, String> {
+fn select_config(
+    state: &str,
+    pid: Option<u32>,
+    live: impl FnOnce(u32) -> Result<(), String>,
+    stopped: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match (state, pid) {
+        ("running", Some(pid)) => live(pid),
+        ("stopped", _) => stopped(),
+        _ => Err("服务状态正在变化，请稍后重试切换配置".into()),
+    }
+}
+
+pub(super) fn service_guard() -> Result<OwnedHandle, String> {
+    management_guard(r"Global\Singboard.Service.Management")
+}
+
+fn management_guard(name: &str) -> Result<OwnedHandle, String> {
+    let name = ipc::wide(name);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io_error(std::io::Error::last_os_error()));
+    }
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if exists {
+        return Err("另一个管理操作正在进行中".into());
+    }
+    Ok(guard)
+}
+
+fn execute(request: Request, progress: impl Fn(&str)) -> Result<Value, String> {
+    let _guard = service_guard()?;
     let Request {
         operation,
         data_dir,
@@ -370,15 +422,11 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
     } = request;
     match operation {
         Operation::Start { service } => {
-            super::component::start_with_snapshot(&data_dir, &service, &user_sid, false, helper_exe)?
+            super::managed::start_with_snapshot(&data_dir, &service, &user_sid, false)?
         }
-        Operation::Stop { service } => {
-            if !super::component::stop_core_via_daemon(&service)? {
-                scm::stop_service(&service)?;
-            }
-        }
+        Operation::Stop { service } => super::install::stop_core(&service)?,
         Operation::Restart { service } => {
-            super::component::start_with_snapshot(&data_dir, &service, &user_sid, true, helper_exe)?
+            super::managed::start_with_snapshot(&data_dir, &service, &user_sid, true)?
         }
         Operation::Install {
             service,
@@ -388,12 +436,12 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
             delay,
         } => {
             if scm::query_service_status(super::SERVICE_NAME)?.state == "not_installed" {
-                if let Some(old_name) = super::component::legacy_service_name(&data_dir)? {
-                    super::component::migrate(&data_dir, &old_name, &user_sid, helper_exe)?;
+                if let Some(old_name) = super::managed::legacy_service_name(&data_dir)? {
+                    super::managed::migrate(&data_dir, &old_name, &user_sid)?;
                 }
             }
             let plan = runtime::SnapshotPlan::capture(&core, &config, &working_dir.to_string_lossy())?;
-            super::component::configure(
+            super::managed::configure(
                 &service,
                 &plan,
                 &user_sid,
@@ -402,16 +450,21 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
                     enabled: true,
                     delay_seconds: delay,
                 }),
-                helper_exe,
             )?;
         }
         Operation::UseConfig { service, config } => {
             if service != super::SERVICE_NAME {
                 return Err("请先同步旧版服务组件".into());
             }
-            let current = runtime::Snapshot::read(&service)?;
-            let plan = current.plan_refresh_with_config(&config)?;
-            super::component::configure(&service, &plan, &user_sid, false, None, helper_exe)?;
+            let status = scm::query_service_status(&service)?;
+            select_config(&status.state, status.pid,
+                |pid| super::install::select_via_daemon(&service, pid, &config),
+                || {
+                    let current = runtime::Snapshot::read(&service)?;
+                    let plan = current.plan_refresh_with_config(&config)?;
+                    super::managed::configure(&service, &plan, &user_sid, false, None)
+                },
+            )?;
         }
         Operation::Uninstall { service } => {
             scm::delete_startup_task(&service)?;
@@ -432,16 +485,15 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
                 }
             }
             runtime::remove_all_runtimes();
-            super::component::cleanup_legacy_files(&data_dir)?;
+            super::managed::cleanup_legacy_files(&data_dir)?;
         }
         Operation::Sync { service } => {
-            let plan = runtime::Snapshot::read(&service)?.plan_refresh_config()?;
-            super::component::configure(&service, &plan, &user_sid, false, None, helper_exe)?;
-            super::component::cleanup_legacy_files(&data_dir)?;
+            super::install::refresh_service(&service, &user_sid, false)?;
+            super::managed::cleanup_legacy_files(&data_dir)?;
             return Ok(Value::String("updated".into()));
         }
         Operation::Migrate { service } => {
-            super::component::migrate(&data_dir, &service, &user_sid, helper_exe)?;
+            super::managed::migrate(&data_dir, &service, &user_sid)?;
             return Ok(Value::String("migrated".into()));
         }
         Operation::SetAutostart {
@@ -451,13 +503,14 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
         } => {
             singboard_service::params::write_autostart_config(&service, enabled, delay)?;
             let _ = scm::delete_startup_task(&service);
-            let _ = super::component::set_autostart_via_daemon(&service, enabled, delay);
+            let _ = super::install::set_autostart_via_daemon(&service, enabled, delay);
         }
         Operation::UpdateCore {
             service,
             staging,
             target,
             files,
+            stop_core,
         } => {
             use sha2::{Digest, Sha256};
             let mut verified = Vec::new();
@@ -472,34 +525,46 @@ fn execute(request: Request, helper_exe: &[u8], progress: impl Fn(&str)) -> Resu
             let service = if service != super::SERVICE_NAME
                 && scm::query_service_status(&service)?.state != "not_installed"
             {
-                super::component::migrate(&data_dir, &service, &user_sid, helper_exe)?;
+                super::managed::migrate(&data_dir, &service, &user_sid)?;
                 super::SERVICE_NAME.to_string()
             } else {
                 service
             };
-            return runtime::apply_update(&user_sid, &service, &target, &verified, &progress, helper_exe)
-                .map(Value::Bool);
+            let report = runtime::apply_update(
+                &user_sid, &service, &target, &verified, stop_core, &progress,
+            )?;
+            return serde_json::to_value(report).map_err(|e| e.to_string());
+        }
+        Operation::SyncCore {
+            service,
+            direction,
+            files,
+        } => {
+            if service != super::SERVICE_NAME {
+                return Err("请先同步旧版服务组件".into());
+            }
+            let report = runtime::sync_core(&user_sid, &service, direction, &files, &progress)?;
+            return serde_json::to_value(report).map_err(|e| e.to_string());
         }
         Operation::ReplacePanel {
             source,
             target,
             hash,
+            expected,
         } => {
-            use sha2::{Digest, Sha256};
-            // 固定源/目标目录链，拒绝符号链接与重解析点，防止校验后被替换
             let _source_dir =
                 super::protected::Directory::pin(source.parent().ok_or("更新源目录无效")?)?;
             let _target_dir =
                 super::protected::Directory::pin(target.parent().ok_or("面板目录无效")?)?;
-            runtime::require_regular_source(&source)?;
-            runtime::require_regular_source(&target)?;
-            let bytes = std::fs::read(&source).map_err(|e| format!("读取更新文件失败: {e}"))?;
-            if format!("{:x}", Sha256::digest(&bytes)) != hash.to_ascii_lowercase() {
-                return Err("下载的 EXE 已发生变化".into());
+            super::snapshot::require_regular_source(&source)?;
+            super::snapshot::require_regular_source(&target)?;
+            let content = std::fs::read(&source).map_err(|e| format!("读取更新文件失败: {e}"))?;
+            use sha2::{Digest, Sha256};
+            if format!("{:x}", Sha256::digest(&content)) != hash.to_ascii_lowercase()
+                || helper::sha256_file(&target)? != expected.to_ascii_lowercase() {
+                return Err("面板文件已发生变化，请重新检查更新".into());
             }
-            // overwrite_bytes_with_backup 内部已对占用重试
-            crate::self_update::overwrite_bytes_with_backup(&bytes, &target)
-                .map_err(|e| e.to_string())?;
+            crate::self_update::overwrite_bytes_with_backup(&content, &target).map_err(|e| e.to_string())?;
         }
     }
     Ok(Value::Null)
@@ -520,5 +585,37 @@ mod tests {
     fn quotes_paths_without_losing_trailing_slashes() {
         assert_eq!(quote_arg(r"C:\App Data\"), "\"C:\\App Data\\\\\"");
         assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn elevated_selection_never_bypasses_a_live_daemon() {
+        let result = select_config("running", Some(7), |pid| {
+            assert_eq!(pid, 7);
+            Err("unavailable".into())
+        }, || panic!());
+        assert_eq!(result.unwrap_err(), "unavailable");
+        for (state, pid) in [("running", None), ("starting", Some(7)), ("stopping", None)] {
+            assert!(select_config(state, pid, |_| panic!(), || panic!()).is_err());
+        }
+        assert!(select_config("stopped", None, |_| panic!(), || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn elevated_operations_hold_the_guard_across_processes_until_publication() {
+        let key = "SINGBOARD_TEST_ADMIN_GUARD";
+        if let Ok(name) = std::env::var(key) {
+            assert_eq!(management_guard(&name).unwrap_err(), "另一个管理操作正在进行中");
+            return;
+        }
+        let name = format!(r"Global\Singboard.Test.Management.{}", std::process::id());
+        let guard = management_guard(&name).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("elevated_operations_hold_the_guard_across_processes_until_publication")
+            .env(key, &name)
+            .output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        drop(guard);
+        assert!(management_guard(&name).is_ok());
     }
 }

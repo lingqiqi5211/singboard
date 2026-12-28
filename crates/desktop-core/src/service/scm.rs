@@ -92,6 +92,8 @@ pub struct ServiceStatus {
     pub exit_code: u32,
     #[serde(skip)]
     pub last_error: Option<String>,
+    #[serde(skip)]
+    pub startup_progress: Option<String>,
 }
 
 fn process_status(svc: ScHandle) -> Result<SERVICE_STATUS_PROCESS, String> {
@@ -125,6 +127,7 @@ pub fn query_service_status(service_name: &str) -> Result<ServiceStatus, String>
                     uptime_seconds: None,
                     exit_code: 0,
                     last_error: None,
+                    startup_progress: None,
                 });
             }
             Err(e) => {
@@ -161,6 +164,7 @@ pub fn query_service_status(service_name: &str) -> Result<ServiceStatus, String>
             uptime_seconds: None,
             exit_code: status.dwWin32ExitCode,
             last_error: None,
+            startup_progress: None,
         })
     }
 }

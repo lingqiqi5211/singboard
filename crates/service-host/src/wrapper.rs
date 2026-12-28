@@ -39,6 +39,7 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const RETRY_LOG_MAX_BYTES: usize = 64 * 1024;
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const GRACEFUL_STOP_SECONDS: u64 = 5;
+const CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_ATTEMPT_TIMEOUTS: [u64; 3] = [12, 18, 25];
 const STARTUP_RETRY_DELAY_SECONDS: u64 = 2;
 const STARTUP_SETTLE_MS: u64 = 250;
@@ -287,6 +288,67 @@ fn make_stopped_status(exit_code: u32) -> ServiceStatus {
 
 fn read_stderr_output(child: &CoreProcess) -> Option<String> {
     child.stderr.wait_and_snapshot(Duration::from_secs(2))
+}
+
+pub fn check_config(
+    executable: &Path,
+    work_dir: &Path,
+    bytes: &[u8],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Result<(), String>, String> {
+    let mut command = Command::new(executable);
+    command
+        .args(["check", "--disable-color", "-c", "stdin", "-D"])
+        .arg(work_dir)
+        .current_dir(executable.parent().ok_or("核心路径无效")?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    let mut process = CoreProcess::spawn(&mut command)?;
+    let mut stdin = process.child.stdin.take().ok_or("无法打开配置校验输入")?;
+    std::thread::scope(move |scope| {
+        let writer = std::thread::Builder::new()
+            .spawn_scoped(scope, move || stdin.write_all(bytes))
+            .map_err(|err| format!("启动配置校验输入线程失败: {err}"))?;
+        let deadline = Instant::now() + CONFIG_CHECK_TIMEOUT;
+        loop {
+            if is_cancelled() || Instant::now() >= deadline {
+                terminate_core_immediately(process)?;
+                return Err(if is_cancelled() {
+                    "配置校验已取消".into()
+                } else {
+                    format!(
+                        "sing-box 配置校验超时（{} 秒）",
+                        CONFIG_CHECK_TIMEOUT.as_secs()
+                    )
+                });
+            }
+            match process.child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        let detail = read_stderr_output(&process);
+                        return match (status.code(), detail) {
+                            (Some(1), Some(detail)) => Ok(Err(format!("配置校验失败: {detail}"))),
+                            (_, Some(detail)) => {
+                                Err(format!("sing-box 校验进程异常退出 ({status}): {detail}"))
+                            }
+                            _ => Err(format!("sing-box 校验进程退出 ({status})")),
+                        };
+                    }
+                    writer
+                        .join()
+                        .map_err(|_| "配置校验输入线程异常")?
+                        .map_err(|err| format!("写入配置校验数据失败: {err}"))?;
+                    return Ok(Ok(()));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    let _ = terminate_core_immediately(process);
+                    return Err(format!("等待配置校验结果失败: {err}"));
+                }
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,36 +690,84 @@ fn tcp_port_occupied(target: &ProbeTarget) -> bool {
         .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(150)).is_ok())
 }
 
-fn check_probes_unready<'a>(
-    targets: &'a [ProbeTarget],
+fn probe_all<T: Send>(targets: &[ProbeTarget], probe: impl Fn(&ProbeTarget) -> T + Sync) -> Vec<T> {
+    let mut results = Vec::with_capacity(targets.len());
+    for group in targets.chunks(4) {
+        std::thread::scope(|scope| {
+            let probe = &probe;
+            let workers = group[1..]
+                .iter()
+                .map(|target| {
+                    std::thread::Builder::new().spawn_scoped(scope, move || probe(target))
+                })
+                .collect::<Vec<_>>();
+            results.push(probe(&group[0]));
+            for (worker, target) in workers.into_iter().zip(&group[1..]) {
+                results.push(match worker {
+                    Ok(worker) => worker.join().unwrap(),
+                    Err(_) => probe(target),
+                });
+            }
+        });
+    }
+    results
+}
+
+struct UnreadyProbe<'a> {
+    target: &'a ProbeTarget,
+    status: ProbeStatus,
+    elapsed: Duration,
+}
+
+fn check_probes_unready(
+    targets: &[ProbeTarget],
     connect_timeout: Duration,
     io_timeout: Duration,
-) -> Vec<(&'a ProbeTarget, ProbeStatus)> {
+) -> Vec<UnreadyProbe<'_>> {
+    let statuses = probe_all(targets, |target| {
+        let start = Instant::now();
+        let status = probe_target_status(target, connect_timeout, io_timeout);
+        (status, start.elapsed())
+    });
     targets
         .iter()
-        .filter_map(|target| {
-            let status = probe_target_status(target, connect_timeout, io_timeout);
-            (status != ProbeStatus::Ready).then_some((target, status))
+        .zip(statuses)
+        .filter_map(|(target, (status, elapsed))| {
+            (status != ProbeStatus::Ready).then_some(UnreadyProbe {
+                target,
+                status,
+                elapsed,
+            })
         })
         .collect()
 }
 
-fn format_unready_targets(targets: &[(&ProbeTarget, ProbeStatus)]) -> String {
+fn format_unready_targets(targets: &[UnreadyProbe<'_>]) -> String {
     targets
         .iter()
-        .map(|(target, status)| {
-            let addr = target
-                .addrs
-                .first()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let state = match status {
-                ProbeStatus::AppUnresponsive => "TCP已连通但应用层无响应",
-                ProbeStatus::TcpRefused => "端口未监听",
-                ProbeStatus::Ready => "已就绪",
-            };
-            format!("{} ({addr}) [{state}]", target.label)
-        })
+        .map(
+            |UnreadyProbe {
+                 target,
+                 status,
+                 elapsed,
+             }| {
+                let addr = target
+                    .addrs
+                    .first()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let state = match status {
+                    ProbeStatus::AppUnresponsive => "TCP已连通但应用层无响应",
+                    ProbeStatus::TcpRefused => "端口未监听",
+                    ProbeStatus::Ready => "已就绪",
+                };
+                format!(
+                    "{} ({addr}) [{state}, {}ms]",
+                    target.label,
+                    elapsed.as_millis()
+                )
+            },
+        )
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -689,13 +799,17 @@ fn process_cpu_time_ms(child: &CoreProcess) -> Option<u64> {
     Some((filetime_to_u64(kernel).saturating_add(filetime_to_u64(user))) / 10_000)
 }
 
-fn is_fatal_startup_error(stderr: &str) -> bool {
+fn retryable_startup_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    [
+    let lower = lower
+        .rsplit_once("fatal")
+        .map_or(lower.as_str(), |(_, fatal)| fatal);
+    if [
         "decode config",
         "parse config",
         "invalid json",
         "unknown field",
+        "not found:",
         "syntax error",
         "duplicate ",
         "no such file",
@@ -703,6 +817,24 @@ fn is_fatal_startup_error(stderr: &str) -> bool {
         "cannot find the path",
         "address already in use",
         "only one usage of each socket address",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    [
+        "i/o timeout",
+        "context deadline exceeded",
+        "connection timed out",
+        "connection refused",
+        "actively refused",
+        "connection reset",
+        "temporarily unavailable",
+        "network is unreachable",
+        "unreachable network",
+        "temporary failure",
+        "being used by another process",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -763,6 +895,8 @@ fn wait_for_core_ready(
     let mut ready_seen_at: Option<Instant> = None;
     let connect_timeout = Duration::from_millis(STARTUP_PROBE_CONNECT_MS);
     let io_timeout = Duration::from_millis(STARTUP_PROBE_IO_MS);
+    let cpu_start = process_cpu_time_ms(child);
+    let mut rounds = 0;
 
     loop {
         if is_cancelled() {
@@ -774,10 +908,25 @@ fn wait_for_core_ready(
             Err(e) => return ReadyOutcome::Error(format!("检查 sing-box 进程状态失败: {e}")),
         }
 
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let unready = check_probes_unready(
+            active_probes,
+            connect_timeout.min(remaining),
+            io_timeout.min(remaining),
+        );
+        rounds += 1;
+        if is_cancelled() {
+            return ReadyOutcome::Stopped;
+        }
+        if let Ok(Some(status)) = child.child.try_wait() {
+            return ReadyOutcome::Exited(status.code());
+        }
         let ready_now = if active_probes.is_empty() {
             started_at.elapsed() >= fallback_alive
         } else {
-            check_probes_unready(active_probes, connect_timeout, io_timeout).is_empty()
+            unready.is_empty()
         };
 
         if ready_now {
@@ -795,10 +944,7 @@ fn wait_for_core_ready(
         }
 
         if Instant::now() >= deadline {
-            let cpu_before = process_cpu_time_ms(child);
-            let unready = check_probes_unready(active_probes, connect_timeout, io_timeout);
-            let cpu_after = process_cpu_time_ms(child);
-            let cpu_note = match (cpu_before, cpu_after) {
+            let cpu_note = match (cpu_start, process_cpu_time_ms(child)) {
                 (Some(before), Some(after)) => {
                     format!("，cpu_delta={}ms", after.saturating_sub(before))
                 }
@@ -810,21 +956,21 @@ fn wait_for_core_ready(
             } else {
                 format!("，未就绪端点: {}", format_unready_targets(&unready))
             };
-            let detail = if live_tail.is_empty() {
-                format!(
-                    "startup 超时 ({}s){missing}{cpu_note}",
-                    timeout.as_secs()
-                )
-            } else {
-                format!(
-                    "startup 超时 ({}s){missing}{cpu_note}\n{live_tail}",
-                    timeout.as_secs()
-                )
-            };
+            let mut detail = format!(
+                "startup 超时 ({}s)，pid={}，elapsed={}ms，探测 {rounds} 轮{missing}{cpu_note}",
+                timeout.as_secs(),
+                child.child.id(),
+                started_at.elapsed().as_millis()
+            );
+            if !live_tail.is_empty() {
+                detail.push('\n');
+                detail.push_str(&live_tail);
+            }
             return ReadyOutcome::TimedOut(detail);
         }
 
-        std::thread::sleep(Duration::from_millis(100));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(Duration::from_millis(100).min(remaining));
     }
 }
 
@@ -878,11 +1024,13 @@ fn start_core_with_retries(
             }
         }
 
+        let occupied = probe_all(&probes.endpoints, tcp_port_occupied);
         let active_probes: Vec<ProbeTarget> = probes
             .endpoints
             .iter()
-            .filter(|target| !tcp_port_occupied(target))
-            .cloned()
+            .zip(occupied)
+            .filter(|(_, occupied)| !occupied)
+            .map(|(target, _)| target.clone())
             .collect();
 
         let mut child = spawn_attempt()?;
@@ -912,12 +1060,12 @@ fn start_core_with_retries(
                 let stderr = read_stderr_output(&child);
                 let _ = terminate_core_immediately(child);
                 if let Some(stderr) = stderr {
-                    if is_fatal_startup_error(&stderr) {
+                    if !retryable_startup_error(&stderr) {
                         return Err(stderr);
                     }
                     last_error = Some(stderr);
                 } else {
-                    last_error = Some(match code {
+                    return Err(match code {
                         Some(code) => {
                             format!("sing-box 启动后立即退出 (退出码 {code})，未捕获到错误输出")
                         }
@@ -936,7 +1084,7 @@ fn start_core_with_retries(
             on_retry(attempt, total, detail);
             if index + 1 < total {
                 retry_warning = Some(format!(
-                    "第 {attempt}/{total} 次启动异常，已自动强杀重试: {}",
+                    "第 {attempt}/{total} 次启动异常，已自动重试: {}",
                     detail.lines().next().unwrap_or(detail)
                 ));
             }
@@ -1129,6 +1277,7 @@ fn refresh_protected_config_in_place(
         svc_name,
         &next_config.to_string_lossy(),
         source_str.as_deref(),
+        false,
     )?;
     if current_config != next_config && current_config.parent() == Some(runtime_dir) {
         let _ = fs::remove_file(&current_config);
@@ -1189,21 +1338,6 @@ fn wait_for_network_ready(max_wait: Duration, is_cancelled: &impl Fn() -> bool) 
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-}
-
-fn sleep_cancelable(duration: Duration, is_cancelled: &impl Fn() -> bool) -> bool {
-    if duration.is_zero() {
-        return !is_cancelled();
-    }
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if is_cancelled() {
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
-    }
-    !is_cancelled()
 }
 
 fn remove_error_log(svc_name: &str) {
@@ -1340,6 +1474,8 @@ fn stop_core_gracefully(
 }
 
 struct SharedDaemonState {
+    selection: u64,
+    autostart_pending: bool,
     core_state: CoreLifecycleState,
     core_pid: Option<u32>,
     started_at: Option<Instant>,
@@ -1362,6 +1498,7 @@ impl SharedDaemonState {
             last_startup_warning: self.last_startup_warning.clone(),
             autostart_enabled: self.autostart_enabled,
             autostart_delay_seconds: self.autostart_delay_seconds,
+            autostart_pending: Some(self.autostart_pending),
         }
     }
 }
@@ -1369,6 +1506,7 @@ impl SharedDaemonState {
 enum SupervisorCommand {
     BootAutostart,
     StartCore {
+        selection: u64,
         refreshed_config: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<DaemonStatus, String>>,
     },
@@ -1376,6 +1514,7 @@ enum SupervisorCommand {
         reply: oneshot::Sender<Result<DaemonStatus, String>>,
     },
     RestartCore {
+        selection: u64,
         refreshed_config: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<DaemonStatus, String>>,
     },
@@ -1430,9 +1569,15 @@ impl SupervisorHandle {
 }
 
 trait SupervisorBackend: Send + 'static {
+    fn validate_config(
+        &self,
+        bytes: Option<&[u8]>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String>;
     fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String>;
+    fn select_source(&mut self, path: &Path) -> Result<(), String>;
     fn refresh_config(&mut self, bytes: &[u8], new_source: Option<&Path>) -> Result<(), String>;
-    fn try_read_boot_source_config(&mut self) -> Option<Vec<u8>>;
+    fn read_boot_source_config(&mut self) -> Result<Option<Vec<u8>>, String>;
     fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String>;
     fn clear_error_log(&mut self);
     fn write_error_log(&mut self, message: &str);
@@ -1463,6 +1608,24 @@ struct WindowsServiceBackend {
 }
 
 impl SupervisorBackend for WindowsServiceBackend {
+    fn validate_config(
+        &self,
+        bytes: Option<&[u8]>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let (singbox_path, config_path, working_dir) = read_service_params(&self.svc_name)?;
+        let work_dir = resolve_work_dir(&singbox_path, &config_path, &working_dir)?;
+        let saved;
+        let config = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                saved = read_regular_config_file(Path::new(&config_path))?;
+                &saved
+            }
+        };
+        check_config(Path::new(&singbox_path), &work_dir, config, is_cancelled)?
+    }
+
     fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String> {
         let (singbox_path, config_path, working_dir) = read_service_params(&self.svc_name)?;
         let work_dir = resolve_work_dir(&singbox_path, &config_path, &working_dir)?;
@@ -1470,14 +1633,18 @@ impl SupervisorBackend for WindowsServiceBackend {
         Ok((singbox_path, config_path, work_dir, probes))
     }
 
+    fn select_source(&mut self, path: &Path) -> Result<(), String> {
+        let (_, config, _) = read_service_params(&self.svc_name)?;
+        write_service_config_paths(&self.svc_name, &config, Some(&path.to_string_lossy()), true)
+    }
+
     fn refresh_config(&mut self, bytes: &[u8], new_source: Option<&Path>) -> Result<(), String> {
         refresh_protected_config_in_place(&self.svc_name, bytes, new_source).map(|_| ())
     }
 
-    fn try_read_boot_source_config(&mut self) -> Option<Vec<u8>> {
-        let (_, source_config) = read_service_sources(&self.svc_name).ok()?;
-        let path = PathBuf::from(source_config);
-        read_regular_config_file(&path).ok()
+    fn read_boot_source_config(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let (_, source, pending) = read_service_sources(&self.svc_name)?;
+        read_selected_config(Path::new(&source), pending, read_regular_config_file)
     }
 
     fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String> {
@@ -1534,6 +1701,8 @@ fn spawn_supervisor(
 ) -> (SupervisorHandle, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Mutex::new(SharedDaemonState {
+        selection: 0,
+        autostart_pending: false,
         core_state: CoreLifecycleState::Stopped,
         core_pid: None,
         started_at: None,
@@ -1591,6 +1760,7 @@ fn run_supervisor_loop(
         guard.core_pid = None;
         guard.started_at = None;
         guard.last_error = error;
+        guard.last_startup_warning = None;
     };
 
     let stop_running = |child: &mut Option<CoreProcess>,
@@ -1632,13 +1802,36 @@ fn run_supervisor_loop(
                      shutting_down: &Arc<AtomicBool>|
      -> Result<DaemonStatus, String> {
         cancel_op.store(false, Ordering::SeqCst);
-        if let Some(bytes) = refreshed_config {
-            backend.refresh_config(&bytes, new_source)?;
+        let is_cancelled =
+            || cancel_op.load(Ordering::SeqCst) || shutting_down.load(Ordering::SeqCst);
+        let prepare = || {
+            backend.validate_config(refreshed_config.as_deref(), &is_cancelled)?;
+            if is_cancelled() {
+                return Err("配置校验已取消".to_string());
+            }
+            if let Some(path) = new_source && child.is_some() {
+                return backend.select_source(path);
+            }
+            if let Some(bytes) = refreshed_config {
+                backend.refresh_config(&bytes, new_source)?;
+            }
+            Ok(())
+        };
+        if let Err(err) = prepare() {
+            if child.is_none() && !is_cancelled() {
+                backend.write_error_log(&err);
+                set_stopped(state, Some(err.clone()));
+            }
+            return Err(err);
         }
-        if child.is_some() {
+        if new_source.is_some() {
+            if child.is_none() {
+                backend.clear_error_log();
+                set_stopped(state, None);
+            }
             return Ok(state.lock().unwrap().snapshot());
         }
-        *monitor = None;
+        stop_running(child, monitor, state)?;
         backend.clear_error_log();
         {
             let mut guard = state.lock().unwrap();
@@ -1646,7 +1839,9 @@ fn run_supervisor_loop(
             guard.core_pid = None;
             guard.started_at = None;
             guard.last_error = None;
-            guard.last_startup_warning = None;
+            guard.last_startup_warning = (self_heals_used > 0).then(|| {
+                format!("核心无响应，正在自动恢复（{self_heals_used}/{POST_START_MAX_SELF_HEALS}）")
+            });
         }
         let (singbox_path, config_path, work_dir, probes) = match backend.load_launch_spec() {
             Ok(spec) => spec,
@@ -1659,8 +1854,6 @@ fn run_supervisor_loop(
         let timeouts = backend.startup_timeouts();
         let retry_delay = backend.retry_delay();
         let fallback_alive = backend.fallback_alive();
-        let is_cancelled =
-            || cancel_op.load(Ordering::SeqCst) || shutting_down.load(Ordering::SeqCst);
         let outcome = start_core_with_retries(
             &probes,
             &timeouts,
@@ -1669,6 +1862,16 @@ fn run_supervisor_loop(
             &is_cancelled,
             || backend.spawn_core(&singbox_path, &config_path, &work_dir),
             |attempt, total, detail| {
+                if attempt < total {
+                    let next = attempt + 1;
+                    let reason = if detail.starts_with("startup 超时") {
+                        "接口未就绪"
+                    } else {
+                        "核心启动暂时失败"
+                    };
+                    state.lock().unwrap().last_startup_warning =
+                        Some(format!("{reason}，正在重试（第 {next}/{total} 次启动）"));
+                }
                 backend.write_retry_log(attempt, total, detail);
             },
         );
@@ -1709,7 +1912,12 @@ fn run_supervisor_loop(
         }
     };
 
+    let mut boot_deadline: Option<Instant> = None;
     loop {
+        if child.is_some() || cancel_autostart.load(Ordering::SeqCst) {
+            boot_deadline = None;
+            state.lock().unwrap().autostart_pending = false;
+        }
         let cmd = if child.is_some() {
             let offsets = backend.post_start_check_offsets();
             let poll_wait = monitor
@@ -1799,8 +2007,9 @@ fn run_supervisor_loop(
                                         .map(|p| p.stderr.snapshot())
                                         .unwrap_or_default();
                                     let summary = format!(
-                                        "post-start {}s 复检连续2次失败，未就绪端点: {}{cpu_note}",
+                                        "post-start {}s 复检连续2次失败，pid={}，未就绪端点: {}{cpu_note}",
                                         due.as_secs(),
+                                        child.as_ref().unwrap().child.id(),
                                         format_unready_targets(&second_unready)
                                     );
                                     let diag = if stderr_tail.is_empty() {
@@ -1854,6 +2063,12 @@ fn run_supervisor_loop(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        } else if let Some(deadline) = boot_deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => Some(SupervisorCommand::BootAutostart),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else {
             match rx.recv() {
                 Ok(cmd) => Some(cmd),
@@ -1867,10 +2082,13 @@ fn run_supervisor_loop(
 
         match cmd {
             SupervisorCommand::BootAutostart => {
+                let waited = boot_deadline.take().is_some();
+                state.lock().unwrap().autostart_pending = true;
                 if child.is_some()
                     || cancel_autostart.load(Ordering::SeqCst)
                     || shutting_down.load(Ordering::SeqCst)
                 {
+                    state.lock().unwrap().autostart_pending = false;
                     continue;
                 }
                 let (enabled, delay_secs) = {
@@ -1878,6 +2096,7 @@ fn run_supervisor_loop(
                     (guard.autostart_enabled, guard.autostart_delay_seconds)
                 };
                 if !enabled {
+                    state.lock().unwrap().autostart_pending = false;
                     continue;
                 }
                 let wait_cancelled = || {
@@ -1885,34 +2104,51 @@ fn run_supervisor_loop(
                         || cancel_op.load(Ordering::SeqCst)
                         || shutting_down.load(Ordering::SeqCst)
                 };
-                if !backend.wait_network_ready(&wait_cancelled) {
-                    continue;
-                }
-                if !sleep_cancelable(Duration::from_secs(u64::from(delay_secs)), &wait_cancelled) {
-                    continue;
+                if !waited {
+                    if !backend.wait_network_ready(&wait_cancelled) {
+                        state.lock().unwrap().autostart_pending = false;
+                        continue;
+                    }
+                    if delay_secs > 0 {
+                        boot_deadline = Some(Instant::now() + Duration::from_secs(u64::from(delay_secs)));
+                        continue;
+                    }
                 }
                 if wait_cancelled() || child.is_some() {
+                    state.lock().unwrap().autostart_pending = false;
                     continue;
                 }
-                if let Some(boot_config) = backend.try_read_boot_source_config() {
-                    let _ = backend.refresh_config(&boot_config, None);
-                }
+                let boot_config = match backend.read_boot_source_config() {
+                    Ok(config) => config,
+                    Err(err) => {
+                        backend.write_error_log(&err);
+                        set_stopped(&state, Some(err));
+                        state.lock().unwrap().autostart_pending = false;
+                        continue;
+                    }
+                };
                 let _ = start_now(
                     &mut child,
                     &mut monitor,
                     &state,
                     &mut backend,
-                    None,
+                    boot_config,
                     None,
                     0,
                     &cancel_op,
                     &shutting_down,
                 );
+                state.lock().unwrap().autostart_pending = false;
             }
             SupervisorCommand::StartCore {
+                selection,
                 refreshed_config,
                 reply,
             } => {
+                if selection != state.lock().unwrap().selection {
+                    let _ = reply.send(Err("配置已切换，请重新启动核心".into()));
+                    continue;
+                }
                 if child.is_some() {
                     let _ = reply.send(Ok(state.lock().unwrap().snapshot()));
                     continue;
@@ -1932,6 +2168,7 @@ fn run_supervisor_loop(
             }
             SupervisorCommand::StopCore { reply } => {
                 cancel_op.store(false, Ordering::SeqCst);
+                state.lock().unwrap().autostart_pending = false;
                 let res = stop_running(&mut child, &mut monitor, &state).map(|_| {
                     let mut guard = state.lock().unwrap();
                     if guard.core_state == CoreLifecycleState::Failed {
@@ -1943,11 +2180,12 @@ fn run_supervisor_loop(
                 let _ = reply.send(res);
             }
             SupervisorCommand::RestartCore {
+                selection,
                 refreshed_config,
                 reply,
             } => {
-                if let Err(err) = stop_running(&mut child, &mut monitor, &state) {
-                    let _ = reply.send(Err(err));
+                if selection != state.lock().unwrap().selection {
+                    let _ = reply.send(Err("配置已切换，请重新启动核心".into()));
                     continue;
                 }
                 let res = start_now(
@@ -1968,30 +2206,22 @@ fn run_supervisor_loop(
                 config_bytes,
                 reply,
             } => {
-                let was_running = child.is_some();
-                if was_running {
-                    if let Err(err) = stop_running(&mut child, &mut monitor, &state) {
-                        let _ = reply.send(Err(err));
-                        continue;
-                    }
-                    let res = start_now(
-                        &mut child,
-                        &mut monitor,
-                        &state,
-                        &mut backend,
-                        Some(config_bytes),
-                        Some(&source_path),
-                        0,
-                        &cancel_op,
-                        &shutting_down,
-                    );
-                    let _ = reply.send(res);
-                } else {
-                    let res = backend
-                        .refresh_config(&config_bytes, Some(&source_path))
-                        .map(|_| state.lock().unwrap().snapshot());
-                    let _ = reply.send(res);
+                let res = start_now(
+                    &mut child,
+                    &mut monitor,
+                    &state,
+                    &mut backend,
+                    Some(config_bytes),
+                    Some(&source_path),
+                    0,
+                    &cancel_op,
+                    &shutting_down,
+                );
+                if res.is_ok() {
+                    let mut guard = state.lock().unwrap();
+                    guard.selection = guard.selection.wrapping_add(1);
                 }
+                let _ = reply.send(res);
             }
             SupervisorCommand::SetAutostart {
                 enabled,
@@ -2016,18 +2246,28 @@ fn run_supervisor_loop(
     }
 }
 
+fn read_selected_config(
+    path: &Path,
+    pending: bool,
+    read: impl FnOnce(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Option<Vec<u8>>, String> {
+    if !path.try_exists().map_err(|e| format!("无法访问源配置: {e}"))? {
+        if pending {
+            return Err(format!("待切换的配置文件不存在，请重新选择配置: {}", path.display()));
+        }
+        return Ok(None);
+    }
+    read(path).map(Some)
+}
+
 fn read_source_config_as_client(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
     svc_name: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Ok((_, source_config)) = read_service_sources(svc_name) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(&source_config);
-    if !path.exists() {
-        return Ok(None);
-    }
-    ipc::impersonate_pipe_client(pipe, || read_regular_config_file(&path)).map(Some)
+    let (_, source, pending) = read_service_sources(svc_name)?;
+    read_selected_config(Path::new(&source), pending, |path| {
+        ipc::impersonate_pipe_client(pipe, || read_regular_config_file(path))
+    })
 }
 
 fn make_control_handler(
@@ -2041,16 +2281,22 @@ fn make_control_handler(
                 let status = supervisor.status();
                 Box::pin(async move { ControlResponse::Ok(status) })
             }
-            ControlRequest::StartCore => {
+            ControlRequest::StartCore | ControlRequest::StartSnapshot => {
+                let selection = supervisor.state.lock().unwrap().selection;
                 supervisor.request_autostart_cancel();
-                let refreshed = match read_source_config_as_client(pipe, &svc_name) {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                let refreshed = if req == ControlRequest::StartSnapshot {
+                    None
+                } else {
+                    match read_source_config_as_client(pipe, &svc_name) {
+                        Ok(bytes) => bytes,
+                        Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                    }
                 };
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if supervisor
                     .tx
                     .send(SupervisorCommand::StartCore {
+                        selection,
                         refreshed_config: refreshed,
                         reply: reply_tx,
                     })
@@ -2085,15 +2331,17 @@ fn make_control_handler(
                 })
             }
             ControlRequest::RestartCore => {
-                supervisor.request_stop_interrupt();
+                let selection = supervisor.state.lock().unwrap().selection;
                 let refreshed = match read_source_config_as_client(pipe, &svc_name) {
                     Ok(bytes) => bytes,
                     Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
                 };
+                supervisor.request_stop_interrupt();
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if supervisor
                     .tx
                     .send(SupervisorCommand::RestartCore {
+                        selection,
                         refreshed_config: refreshed,
                         reply: reply_tx,
                     })
@@ -2117,7 +2365,6 @@ fn make_control_handler(
                     Ok(bytes) => bytes,
                     Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
                 };
-                supervisor.request_stop_interrupt();
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if supervisor
                     .tx
@@ -2210,6 +2457,7 @@ fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
         svc_name: svc_name.to_string(),
     });
     let (supervisor, supervisor_thread) = spawn_supervisor(autostart, backend);
+    supervisor.state.lock().unwrap().autostart_pending = !skip_initial && autostart.enabled;
     let control_handler = make_control_handler(svc_name.to_string(), supervisor.clone());
     let control_server = match control::Server::start(svc_name, &panel_sid, control_handler) {
         Ok(server) => server,
@@ -2575,18 +2823,26 @@ mod tests {
         frozen_h2c.store(true, Ordering::SeqCst);
         frozen_tls.store(true, Ordering::SeqCst);
 
-        assert_eq!(
-            probe_addr_app(addr_http, ProbeKind::ClashHttp, ct, io),
-            ProbeStatus::AppUnresponsive
+        let targets = [
+            (addr_http, ProbeKind::ClashHttp),
+            (addr_h2c, ProbeKind::ServiceApiH2c),
+            (addr_tls, ProbeKind::ServiceApiTls),
+        ]
+        .map(|(addr, kind)| ProbeTarget {
+            label: format!("{kind:?}"),
+            kind,
+            addrs: vec![addr],
+        });
+        let start = Instant::now();
+        let unready = check_probes_unready(&targets, ct, io);
+        let elapsed = start.elapsed();
+        assert_eq!(unready.len(), targets.len());
+        assert!(
+            unready
+                .iter()
+                .all(|p| p.status == ProbeStatus::AppUnresponsive)
         );
-        assert_eq!(
-            probe_addr_app(addr_h2c, ProbeKind::ServiceApiH2c, ct, io),
-            ProbeStatus::AppUnresponsive
-        );
-        assert_eq!(
-            probe_addr_app(addr_tls, ProbeKind::ServiceApiTls, ct, io),
-            ProbeStatus::AppUnresponsive
-        );
+        assert!(elapsed < unready.iter().map(|p| p.elapsed).sum::<Duration>());
 
         stop.store(true, Ordering::SeqCst);
         t_http.join().unwrap();
@@ -2828,6 +3084,17 @@ mod tests {
     }
 
     #[test]
+    fn only_applied_sources_can_fall_back_to_the_running_snapshot() {
+        let path = std::env::temp_dir().join(format!("singboard-pending-{}.json", std::process::id()));
+        assert!(read_selected_config(&path, true, read_regular_config_file).is_err());
+        assert_eq!(read_selected_config(&path, false, read_regular_config_file).unwrap(), None);
+        fs::write(&path, b"{}").unwrap();
+        let applied = read_selected_config(&path, true, read_regular_config_file);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(applied.unwrap(), Some(b"{}".to_vec()));
+    }
+
+    #[test]
     fn read_regular_config_file_validates_paths_and_jsonc() {
         assert!(read_regular_config_file(Path::new("relative.json")).is_err());
 
@@ -2879,6 +3146,17 @@ mod tests {
     }
 
     impl SupervisorBackend for MockBackend {
+        fn validate_config(
+            &self,
+            bytes: Option<&[u8]>,
+            _is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<(), String> {
+            if bytes == Some(br#"{"dns":{"final":"absent"}}"#) {
+                return Err("default DNS server not found: absent".into());
+            }
+            Ok(())
+        }
+
         fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String> {
             Ok((
                 std::env::current_exe()
@@ -2894,13 +3172,17 @@ mod tests {
             ))
         }
 
+        fn select_source(&mut self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
         fn refresh_config(&mut self, _bytes: &[u8], _new_source: Option<&Path>) -> Result<(), String> {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        fn try_read_boot_source_config(&mut self) -> Option<Vec<u8>> {
-            Some(b"{}".to_vec())
+        fn read_boot_source_config(&mut self) -> Result<Option<Vec<u8>>, String> {
+            Ok(Some(b"{}".to_vec()))
         }
 
         fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String> {
@@ -2957,7 +3239,7 @@ mod tests {
         }
 
         fn startup_timeouts(&self) -> Vec<Duration> {
-            vec![Duration::from_secs(2)]
+            vec![Duration::from_secs(2); 2]
         }
 
         fn retry_delay(&self) -> Duration {
@@ -2981,6 +3263,10 @@ mod tests {
     fn supervisor_mock_core_fixture() {
         if std::env::var("SINGBOARD_SUPERVISOR_MOCK_CORE").as_deref() != Ok("1") {
             return;
+        }
+        if std::env::var_os("SINGBOARD_MOCK_TEMPORARY_FAILURE").is_some() {
+            eprintln!("FATAL[0000] start service: download rule-set: i/o timeout");
+            std::process::exit(1);
         }
         if let Ok(ms) = std::env::var("SINGBOARD_SUPERVISOR_MOCK_CRASH_MS") {
             if let Ok(ms) = ms.parse::<u64>() {
@@ -3034,6 +3320,161 @@ mod tests {
     }
 
     #[test]
+    fn config_reference_errors_are_not_retried() {
+        for detail in [
+            "FATAL[0000] create service: default DNS server not found: absent",
+            "FATAL[0000] create service: initialize router: rule[0]: outbound not found: absent",
+        ] {
+            assert!(!retryable_startup_error(detail));
+        }
+        assert!(!retryable_startup_error(
+            "FATAL[0000] create service: invalid route"
+        ));
+        assert!(!retryable_startup_error(
+            "WARN i/o timeout\nFATAL[0000] create service: invalid route"
+        ));
+        assert!(retryable_startup_error(
+            "start service: download rule-set: i/o timeout"
+        ));
+    }
+
+    #[test]
+    fn transient_failure_reports_progress_before_recovery() {
+        let backend = MockBackend {
+            extra_env: Some(Arc::new(|attempt| {
+                if attempt == 0 {
+                    vec![("SINGBOARD_MOCK_TEMPORARY_FAILURE".into(), "1".into())]
+                } else {
+                    Vec::new()
+                }
+            })),
+            ..Default::default()
+        };
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig {
+                enabled: false,
+                delay_seconds: 0,
+            },
+            Box::new(backend),
+        );
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                selection: 0,
+                refreshed_config: None,
+                reply: tx,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = handle.status();
+            if let Some(warning) = status.last_startup_warning {
+                assert_eq!(status.core_state, CoreLifecycleState::Starting);
+                assert!(warning.contains("2/2"));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(status.core_state, CoreLifecycleState::Running);
+        assert!(status.last_error.is_none());
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_config_preserves_running_core_and_snapshot() {
+        let backend = MockBackend::default();
+        let refreshes = backend.refreshes.clone();
+        let spawns = backend.spawns.clone();
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig {
+                enabled: false,
+                delay_seconds: 0,
+            },
+            Box::new(backend),
+        );
+        let invalid = br#"{"dns":{"final":"absent"}}"#.to_vec();
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                selection: 0,
+                refreshed_config: Some(invalid.clone()),
+                reply: tx,
+            })
+            .unwrap();
+        assert!(rx.blocking_recv().unwrap().is_err());
+        assert_eq!(handle.status().core_state, CoreLifecycleState::Failed);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                selection: 0,
+                refreshed_config: Some(b"{}".to_vec()),
+                reply: tx,
+            })
+            .unwrap();
+        let started = rx.blocking_recv().unwrap().unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::RestartCore {
+                selection: 0,
+                refreshed_config: Some(invalid.clone()),
+                reply: tx,
+            })
+            .unwrap();
+        assert!(rx.blocking_recv().unwrap().is_err());
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::UseConfig {
+                source_path: PathBuf::from(r"C:\test\invalid.json"),
+                config_bytes: invalid,
+                reply: tx,
+            })
+            .unwrap();
+        assert!(rx.blocking_recv().unwrap().is_err());
+        assert_eq!(handle.status().core_state, CoreLifecycleState::Running);
+        assert_eq!(handle.status().core_pid, started.core_pid);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn selecting_config_during_boot_delay_keeps_autostart_pending() {
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig { enabled: true, delay_seconds: 1 },
+            Box::new(MockBackend::default()),
+        );
+        handle.tx.send(SupervisorCommand::BootAutostart).unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::UseConfig {
+            source_path: PathBuf::from(r"C:\test\alt.json"),
+            config_bytes: b"{}".to_vec(),
+            reply: tx,
+        }).unwrap();
+        let selected = rx.blocking_recv().unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.status().core_state != CoreLifecycleState::Running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = handle.status();
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+        assert_eq!(selected.core_state, CoreLifecycleState::Stopped);
+        assert_eq!(selected.autostart_pending, Some(true));
+        assert_eq!(started.autostart_pending, Some(false));
+        assert_eq!(started.core_state, CoreLifecycleState::Running);
+    }
+
+    #[test]
     fn supervisor_manages_start_stop_use_config_and_crash_while_staying_resident() {
         let spawns = Arc::new(AtomicUsize::new(0));
         let refreshes = Arc::new(AtomicUsize::new(0));
@@ -3060,6 +3501,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: Some(b"{}".to_vec()),
                 reply: tx,
             })
@@ -3081,6 +3523,21 @@ mod tests {
             .unwrap();
         let switched = rx.blocking_recv().unwrap().unwrap();
         assert_eq!(switched.core_state, CoreLifecycleState::Running);
+        assert_eq!(switched.core_pid, started.core_pid);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::RestartCore {
+                selection: 1,
+                refreshed_config: Some(b"{}".to_vec()),
+                reply: tx,
+            })
+            .unwrap();
+        let restarted = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(restarted.core_state, CoreLifecycleState::Running);
         assert_eq!(spawns.load(Ordering::SeqCst), 2);
         assert_eq!(refreshes.load(Ordering::SeqCst), 2);
 
@@ -3148,6 +3605,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3234,6 +3692,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3323,6 +3782,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3383,5 +3843,56 @@ mod tests {
         assert_eq!(entries, vec![CONFIG_FILE_NAME.to_string()]);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queued_start_cannot_overwrite_a_new_selection() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig { enabled: false, delay_seconds: 0 },
+            Box::new(MockBackend { refreshes: refreshes.clone(), ..Default::default() }),
+        );
+        let (tx, rx) = oneshot::channel();
+        let (start, result) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::UseConfig {
+            source_path: PathBuf::from(r"C:\test\B.json"),
+            config_bytes: br#"{"v":"B"}"#.to_vec(),
+            reply: tx,
+        }).unwrap();
+        handle.tx.send(SupervisorCommand::StartCore {
+            selection: 0,
+            refreshed_config: Some(br#"{"v":"A"}"#.to_vec()),
+            reply: start,
+        }).unwrap();
+        rx.blocking_recv().unwrap().unwrap();
+        let outcome = result.blocking_recv().unwrap();
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stopping_during_the_delay_clears_the_pending_boot_intent() {
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig { enabled: true, delay_seconds: 60 },
+            Box::new(MockBackend::default()),
+        );
+        handle.tx.send(SupervisorCommand::BootAutostart).unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::UseConfig {
+            source_path: PathBuf::from(r"C:\test\alt.json"),
+            config_bytes: b"{}".to_vec(),
+            reply: tx,
+        }).unwrap();
+        assert_eq!(rx.blocking_recv().unwrap().unwrap().autostart_pending, Some(true));
+        handle.request_stop_interrupt();
+        let (tx, rx) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::StopCore { reply: tx }).unwrap();
+        let stopped = rx.blocking_recv().unwrap().unwrap();
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+        assert_eq!(stopped.autostart_pending, Some(false));
+        assert_eq!(stopped.core_state, CoreLifecycleState::Stopped);
     }
 }

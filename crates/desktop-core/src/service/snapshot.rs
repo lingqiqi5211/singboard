@@ -8,8 +8,8 @@ use std::time::Duration;
 
 pub const RUNTIME_DIR_NAME: &str = "runtime";
 pub const CONFIG_FILE_NAME: &str = "config.json";
-const FILE_LOCK_ATTEMPTS: usize = 6;
-const FILE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(400);
+pub(super) const FILE_LOCK_ATTEMPTS: usize = 6;
+pub(super) const FILE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(400);
 const STAGED_PREFIX: &str = ".singboard-new";
 const BACKUP_PREFIX: &str = ".singboard-backup";
 const DAEMON_TEMP_PREFIX: &str = ".singboard-config-";
@@ -35,18 +35,20 @@ pub struct Snapshot {
     pub working_dir: String,
     pub source_core: PathBuf,
     pub source_config: PathBuf,
+    pub config_pending: bool,
 }
 
 impl Snapshot {
     pub fn read(service: &str) -> Result<Self, String> {
         let (core, config, working_dir) = scm::read_service_params(service)?;
-        let (source_core, source_config) = read_service_sources(service)?;
+        let (source_core, source_config, config_pending) = read_service_sources(service)?;
         Ok(Self {
             core: core.into(),
             config: config.into(),
             working_dir,
             source_core: source_core.into(),
             source_config: source_config.into(),
+            config_pending,
         })
     }
 
@@ -61,6 +63,7 @@ impl Snapshot {
             service,
             &self.source_core.to_string_lossy(),
             &self.source_config.to_string_lossy(),
+            self.config_pending,
         )
     }
 
@@ -72,7 +75,7 @@ impl Snapshot {
         self.is_valid_protected_in(is_legacy_runtime_path, false)
     }
 
-    fn has_protected_binaries(&self) -> bool {
+    pub(super) fn has_protected_binaries(&self) -> bool {
         let Ok(root) = protected::Directory::open(false) else {
             return false;
         };
@@ -142,7 +145,17 @@ impl Snapshot {
             })
     }
 
+    pub fn plan_rollback(&self) -> Result<SnapshotPlan, String> {
+        let mut plan = self.plan_refresh_with_config(&self.config)?;
+        plan.source_config = self.source_config.clone();
+        plan.config_pending = self.config_pending;
+        Ok(plan)
+    }
+
     pub fn plan_refresh_config(&self) -> Result<SnapshotPlan, String> {
+        if self.config_pending {
+            return self.plan_refresh_with_config(&self.source_config);
+        }
         if self.is_protected() {
             let config_bytes = read_config_with_fallback(&self.source_config, Some(&self.config))?;
             return Ok(SnapshotPlan {
@@ -151,6 +164,7 @@ impl Snapshot {
                 working_dir: self.working_dir.clone(),
                 source_core: self.source_core.clone(),
                 source_config: self.source_config.clone(),
+                config_pending: false,
             });
         }
         if self.has_protected_binaries() {
@@ -168,6 +182,7 @@ impl Snapshot {
                 working_dir: self.working_dir.clone(),
                 source_core: self.source_core.clone(),
                 source_config: self.source_config.clone(),
+                config_pending: false,
             });
         }
         if self.is_legacy_protected() {
@@ -179,6 +194,7 @@ impl Snapshot {
                 working_dir: self.working_dir.clone(),
                 source_core: self.source_core.clone(),
                 source_config: self.source_config.clone(),
+                config_pending: false,
             });
         }
         let config = if self.config != self.source_config
@@ -203,6 +219,7 @@ impl Snapshot {
                 working_dir: self.working_dir.clone(),
                 source_core: self.source_core.clone(),
                 source_config: config.to_path_buf(),
+                config_pending: false,
             });
         }
         if self.is_legacy_protected() {
@@ -216,6 +233,7 @@ impl Snapshot {
                 working_dir: self.working_dir.clone(),
                 source_core: self.source_core.clone(),
                 source_config: config.to_path_buf(),
+                config_pending: false,
             });
         }
         SnapshotPlan::capture(&self.source_core, config, &self.working_dir)
@@ -233,6 +251,7 @@ pub struct SnapshotPlan {
     pub working_dir: String,
     pub source_core: PathBuf,
     pub source_config: PathBuf,
+    pub config_pending: bool,
 }
 
 impl SnapshotPlan {
@@ -257,11 +276,12 @@ impl SnapshotPlan {
             working_dir,
             source_core: core.to_path_buf(),
             source_config: config.to_path_buf(),
+            config_pending: false,
         })
     }
 
     pub fn for_update(current: &Snapshot, files: &[(String, Vec<u8>)]) -> Result<Self, String> {
-        let fallback = (current.is_protected() || current.is_legacy_protected())
+        let fallback = (!current.config_pending && (current.is_protected() || current.is_legacy_protected()))
             .then_some(current.config.as_path());
         let config_bytes = read_config_with_fallback(&current.source_config, fallback)?;
         Ok(Self {
@@ -270,14 +290,60 @@ impl SnapshotPlan {
             working_dir: current.working_dir.clone(),
             source_core: current.source_core.clone(),
             source_config: current.source_config.clone(),
+            config_pending: false,
         })
     }
 
-    pub fn apply(&self, previous: Option<&Snapshot>) -> Result<AppliedSnapshot, String> {
+    pub fn check_before_stop(&self) -> Result<(), String> {
+        self.check_config()?
+    }
+
+    pub fn check_config(&self) -> Result<Result<(), String>, String> {
+        let root = protected::Directory::open(true)?;
+        let runtime = root.path().join(RUNTIME_DIR_NAME);
+        let work_dir = if self.working_dir.trim().is_empty() {
+            runtime.as_path()
+        } else {
+            Path::new(self.working_dir.trim())
+        };
+        let check = |dir: &protected::Directory| {
+            let executable = dir.path().join("sing-box.exe");
+            dir.validate()?;
+            dir.validate_file(&executable)?;
+            singboard_service::wrapper::check_config(
+                &executable,
+                work_dir,
+                &self.config_bytes,
+                &|| false,
+            )
+        };
+        match &self.binaries {
+            BinaryUpdate::KeepExisting => check(&protected::Directory::pin(&runtime)?),
+            BinaryUpdate::Replace(files) => {
+                validate_binary_files(files)?;
+                let staged = root.create_child(&unique_name(".singboard-check"))?;
+                let path = staged.path().to_path_buf();
+                let result = files
+                    .iter()
+                    .try_for_each(|(name, bytes)| staged.write_new(name, bytes).map(|_| ()))
+                    .and_then(|_| check(&staged));
+                drop(staged);
+                remove_dir_retry(&path);
+                result
+            }
+        }
+    }
+
+    pub fn apply(
+        &self,
+        previous: Option<&Snapshot>,
+        transaction: &mut Option<AppliedSnapshot>,
+    ) -> Result<Snapshot, String> {
         let root = protected::Directory::open(true)?;
         let runtime_dir = root.open_or_create_child(RUNTIME_DIR_NAME)?;
         let storage = ProtectedStorage(&runtime_dir);
-        apply_plan_in_storage(
+        stage_plan(
+            transaction,
             &storage,
             Some(root.path().to_path_buf()),
             self,
@@ -419,6 +485,7 @@ impl RuntimeStorage for ProtectedStorage<'_> {
     }
 }
 
+#[cfg(test)]
 fn apply_plan_in_storage(
     storage: &dyn RuntimeStorage,
     root_dir: Option<PathBuf>,
@@ -427,15 +494,30 @@ fn apply_plan_in_storage(
     retry_attempts: usize,
     retry_delay: Duration,
 ) -> Result<AppliedSnapshot, String> {
+    let mut transaction = None;
+    stage_plan(&mut transaction, storage, root_dir, plan, previous, retry_attempts, retry_delay)?;
+    Ok(transaction.unwrap())
+}
+
+fn stage_plan(
+    transaction: &mut Option<AppliedSnapshot>,
+    storage: &dyn RuntimeStorage,
+    root_dir: Option<PathBuf>,
+    plan: &SnapshotPlan,
+    previous: Option<&Snapshot>,
+    retry_attempts: usize,
+    retry_delay: Duration,
+) -> Result<Snapshot, String> {
     let runtime_dir = storage.dir().to_path_buf();
     let core_path = runtime_dir.join("sing-box.exe");
-    let mut applied = AppliedSnapshot {
+    let applied = transaction.insert(AppliedSnapshot {
         snapshot: Snapshot {
             core: core_path.clone(),
             config: PathBuf::new(),
             working_dir: plan.working_dir.clone(),
             source_core: plan.source_core.clone(),
             source_config: plan.source_config.clone(),
+            config_pending: plan.config_pending,
         },
         runtime_dir: runtime_dir.clone(),
         root_dir,
@@ -444,7 +526,7 @@ fn apply_plan_in_storage(
         retry_attempts,
         retry_delay,
         finished: false,
-    };
+    });
 
     match &plan.binaries {
         BinaryUpdate::KeepExisting => {
@@ -468,10 +550,7 @@ fn apply_plan_in_storage(
                         std::fs::rename(&destination, &backup)
                     }) {
                         drop(staged);
-                        return rollback_with_error(
-                            applied,
-                            format!("备份服务运行文件 {} 失败: {error}", destination.display()),
-                        );
+                        return Err(format!("备份服务运行文件 {} 失败: {error}", destination.display()));
                     }
                     Some(backup)
                 } else {
@@ -485,10 +564,7 @@ fn apply_plan_in_storage(
                     std::fs::rename(staged.path(), &destination)
                 }) {
                     drop(staged);
-                    return rollback_with_error(
-                        applied,
-                        format!("替换服务运行文件 {} 失败: {error}", destination.display()),
-                    );
+                    return Err(format!("替换服务运行文件 {} 失败: {error}", destination.display()));
                 }
                 staged.disarm();
             }
@@ -497,10 +573,7 @@ fn apply_plan_in_storage(
                 if let Err(error) = retry_fs(retry_attempts, retry_delay, || {
                     std::fs::rename(&obsolete, &backup)
                 }) {
-                    return rollback_with_error(
-                        applied,
-                        format!("清理旧核心依赖 {} 失败: {error}", obsolete.display()),
-                    );
+                    return Err(format!("清理旧核心依赖 {} 失败: {error}", obsolete.display()));
                 }
                 applied.replacements.push(FileReplacement {
                     destination: obsolete,
@@ -513,13 +586,13 @@ fn apply_plan_in_storage(
     let config_dest = runtime_dir.join(CONFIG_FILE_NAME);
     let had_old_config = match check_existing_regular_file(&config_dest) {
         Ok(exists) => exists,
-        Err(error) => return rollback_with_error(applied, error),
+        Err(error) => return Err(error),
     };
     let mut staged_config = match storage
         .write_config_file(&unique_name(STAGED_PREFIX), &plan.config_bytes)
     {
         Ok(path) => StagedFile::new(path),
-        Err(error) => return rollback_with_error(applied, error),
+        Err(error) => return Err(error),
     };
     let config_backup = if had_old_config {
         let backup = runtime_dir.join(unique_name(BACKUP_PREFIX));
@@ -527,10 +600,7 @@ fn apply_plan_in_storage(
             std::fs::rename(&config_dest, &backup)
         }) {
             drop(staged_config);
-            return rollback_with_error(
-                applied,
-                format!("备份服务运行配置 {} 失败: {error}", config_dest.display()),
-            );
+            return Err(format!("备份服务运行配置 {} 失败: {error}", config_dest.display()));
         }
         Some(backup)
     } else {
@@ -544,24 +614,11 @@ fn apply_plan_in_storage(
         std::fs::rename(staged_config.path(), &config_dest)
     }) {
         drop(staged_config);
-        return rollback_with_error(
-            applied,
-            format!("替换服务运行配置 {} 失败: {error}", config_dest.display()),
-        );
+        return Err(format!("替换服务运行配置 {} 失败: {error}", config_dest.display()));
     }
     staged_config.disarm();
     applied.snapshot.config = config_dest;
-    Ok(applied)
-}
-
-fn rollback_with_error(
-    mut applied: AppliedSnapshot,
-    error: String,
-) -> Result<AppliedSnapshot, String> {
-    match applied.restore() {
-        Ok(()) => Err(error),
-        Err(rollback) => Err(format!("{error}; {rollback}")),
-    }
+    Ok(applied.snapshot.clone())
 }
 
 fn validate_binary_files(files: &[(String, Vec<u8>)]) -> Result<HashSet<String>, String> {
@@ -633,7 +690,7 @@ fn is_regular_file(path: &Path) -> Result<bool, String> {
     check_existing_regular_file(path)
 }
 
-fn retry_fs<T>(
+pub(super) fn retry_fs<T>(
     attempts: usize,
     delay: Duration,
     mut op: impl FnMut() -> std::io::Result<T>,
@@ -756,13 +813,20 @@ fn is_legacy_runtime_path(path: &Path, root: &Path) -> bool {
             })
 }
 
-fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(super) fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    core_file_paths(core)?
+        .into_iter()
+        .map(|(name, path)| {
+            let bytes = std::fs::read(&path).map_err(|e| format!("读取核心失败: {e}"))?;
+            Ok((name, bytes))
+        })
+        .collect()
+}
+
+pub(super) fn core_file_paths(core: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let parent = core.parent().ok_or("核心目录无效")?;
     require_regular_source(core)?;
-    let mut files = vec![(
-        "sing-box.exe".into(),
-        std::fs::read(core).map_err(|e| format!("读取核心失败: {e}"))?,
-    )];
+    let mut files = vec![("sing-box.exe".to_string(), core.to_path_buf())];
     for entry in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -772,7 +836,7 @@ fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
                 return Err(format!("核心依赖不能是目录或重解析点: {}", path.display()));
             }
-            files.push((name, std::fs::read(&path).map_err(|e| e.to_string())?));
+            files.push((name, path));
         }
     }
     Ok(files)
@@ -822,26 +886,6 @@ mod tests {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let path = std::env::temp_dir().join(unique_name(prefix));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     struct TempStorage(PathBuf);
 
     impl RuntimeStorage for TempStorage {
@@ -874,6 +918,39 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_the_running_config_across_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.json");
+        std::fs::write(&source, b"new").unwrap();
+        for (folder, file) in [("runtime", "config-old.json"), ("runtime-12-345-0", "config.json")] {
+            let runtime = dir.path().join(folder);
+            std::fs::create_dir(&runtime).unwrap();
+            let core = runtime.join("sing-box.exe");
+            let config = runtime.join(file);
+            std::fs::write(&core, b"old-core").unwrap();
+            std::fs::write(&config, b"running").unwrap();
+            let snapshot = Snapshot {
+                core: core.clone(),
+                source_core: core,
+                config,
+                source_config: source.clone(),
+                config_pending: false,
+                working_dir: dir.path().to_string_lossy().into_owned(),
+            };
+            let plan = snapshot.plan_rollback().unwrap();
+            assert_eq!(plan.config_bytes, b"running");
+            assert_eq!(plan.source_config, source);
+            let pending = Snapshot { config_pending: true, source_config: dir.path().join("missing.json"), ..snapshot };
+            assert!(pending.plan_refresh_config().is_err());
+            assert!(SnapshotPlan::for_update(&pending, &[]).is_err());
+            let rollback = pending.plan_rollback().unwrap();
+            assert!(rollback.config_pending);
+            assert_eq!(rollback.config_bytes, b"running");
         }
     }
 
@@ -911,7 +988,7 @@ mod tests {
 
     #[test]
     fn missing_source_config_falls_back_to_protected_snapshot_config() {
-        let dir = TempDir::new("snapshot-fallback");
+        let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.json");
         let existing = dir.path().join("source.json");
         let snapshot_cfg = dir.path().join("runtime-config.json");
@@ -931,7 +1008,7 @@ mod tests {
 
     #[test]
     fn replaces_binaries_in_place_removes_obsolete_dlls_and_cleans_legacy_dirs() {
-        let root = TempDir::new("snapshot-replace");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         let legacy_dir = root.path().join("runtime-12-345-0");
         std::fs::create_dir(&runtime_dir).unwrap();
@@ -949,6 +1026,7 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
         };
         let plan = plan_replace(
             vec![
@@ -971,18 +1049,9 @@ mod tests {
         let new_config = applied.snapshot().config.clone();
         applied.commit();
 
-        assert_eq!(
-            std::fs::read(runtime_dir.join("sing-box.exe")).unwrap(),
-            b"new core"
-        );
-        assert_eq!(
-            std::fs::read(runtime_dir.join("keep.dll")).unwrap(),
-            b"new keep"
-        );
-        assert_eq!(
-            std::fs::read(runtime_dir.join("added.dll")).unwrap(),
-            b"new added"
-        );
+        assert_eq!(std::fs::read(runtime_dir.join("sing-box.exe")).unwrap(), b"new core");
+        assert_eq!(std::fs::read(runtime_dir.join("keep.dll")).unwrap(), b"new keep");
+        assert_eq!(std::fs::read(runtime_dir.join("added.dll")).unwrap(), b"new added");
         assert!(!runtime_dir.join("obsolete.dll").exists());
         assert!(!old_config.exists());
         assert_eq!(new_config, runtime_dir.join(CONFIG_FILE_NAME));
@@ -996,7 +1065,7 @@ mod tests {
 
     #[test]
     fn rollback_restores_replaced_and_obsolete_files_and_previous_config() {
-        let root = TempDir::new("snapshot-rollback");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         std::fs::create_dir(&runtime_dir).unwrap();
         let old_config = runtime_dir.join(CONFIG_FILE_NAME);
@@ -1010,6 +1079,7 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
         };
         let plan = plan_replace(
             vec![
@@ -1032,10 +1102,7 @@ mod tests {
         assert_eq!(std::fs::read(&old_config).unwrap(), b"{\"v\":2}");
         applied.rollback().unwrap();
 
-        assert_eq!(
-            std::fs::read(runtime_dir.join("sing-box.exe")).unwrap(),
-            b"old core"
-        );
+        assert_eq!(std::fs::read(runtime_dir.join("sing-box.exe")).unwrap(), b"old core");
         assert_eq!(
             std::fs::read(runtime_dir.join("obsolete.dll")).unwrap(),
             b"old obsolete"
@@ -1046,7 +1113,7 @@ mod tests {
 
     #[test]
     fn locked_dll_fails_after_retries_and_rolls_back_already_replaced_core() {
-        let root = TempDir::new("snapshot-locked-dll");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         std::fs::create_dir(&runtime_dir).unwrap();
         let core = runtime_dir.join("sing-box.exe");
@@ -1083,7 +1150,7 @@ mod tests {
 
     #[test]
     fn keep_existing_only_rotates_config_without_touching_core_binary() {
-        let root = TempDir::new("snapshot-keep-existing");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         std::fs::create_dir(&runtime_dir).unwrap();
         let core = runtime_dir.join("sing-box.exe");
@@ -1102,6 +1169,7 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
         };
         let plan = SnapshotPlan {
             binaries: BinaryUpdate::KeepExisting,
@@ -1109,6 +1177,7 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
         };
         let storage = TempStorage(runtime_dir.clone());
         let applied = apply_plan_in_storage(
@@ -1131,7 +1200,7 @@ mod tests {
 
     #[test]
     fn remove_runtimes_cleans_fixed_and_legacy_without_touching_other_files() {
-        let root = TempDir::new("snapshot-remove-all");
+        let root = tempfile::tempdir().unwrap();
         let fixed = root.path().join(RUNTIME_DIR_NAME);
         let legacy = root.path().join("runtime-12-345-0");
         let helper = root.path().join("singboard.service");
@@ -1150,7 +1219,7 @@ mod tests {
 
     #[test]
     fn transient_lock_succeeds_after_retry() {
-        let root = TempDir::new("snapshot-transient-lock");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         std::fs::create_dir(&runtime_dir).unwrap();
         let core = runtime_dir.join("sing-box.exe");
@@ -1184,7 +1253,7 @@ mod tests {
 
     #[test]
     fn dropping_uncommitted_applied_snapshot_restores_previous_files() {
-        let root = TempDir::new("snapshot-drop-rollback");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         std::fs::create_dir(&runtime_dir).unwrap();
         let core = runtime_dir.join("sing-box.exe");
@@ -1238,7 +1307,7 @@ mod tests {
 
     #[test]
     fn commit_preserves_fixed_config_updated_by_daemon_and_cleans_legacy_configs() {
-        let root = TempDir::new("snapshot-daemon-config");
+        let root = tempfile::tempdir().unwrap();
         let runtime_dir = root.path().join(RUNTIME_DIR_NAME);
         std::fs::create_dir(&runtime_dir).unwrap();
         let core = runtime_dir.join("sing-box.exe");
@@ -1258,6 +1327,7 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
         };
         let plan = SnapshotPlan {
             binaries: BinaryUpdate::KeepExisting,
@@ -1265,6 +1335,7 @@ mod tests {
             working_dir: r"C:\work".into(),
             source_core: PathBuf::from(r"C:\src\sing-box.exe"),
             source_config: PathBuf::from(r"C:\src\config.json"),
+            config_pending: false,
         };
         let storage = TempStorage(runtime_dir.clone());
         let applied = apply_plan_in_storage(
@@ -1287,5 +1358,25 @@ mod tests {
         assert!(!extra_legacy.exists());
         assert!(!stray_temp.exists());
         assert!(!stray_daemon_temp.exists());
+    }
+
+    #[test]
+    fn locked_replacement_blocks_publication_and_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = TempStorage(root.path().into());
+        let core = root.path().join("sing-box.exe");
+        std::fs::write(&core, b"old").unwrap();
+        let plan = plan_replace(vec![("sing-box.exe".into(), b"new".to_vec())], b"{}");
+        let tx = apply_plan_in_storage(&storage, None, &plan, None, 1, Duration::ZERO).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&core).unwrap();
+        let mut restarted = false;
+        let result = super::super::runtime::restore_runtime(Some(tx), || {
+            restarted = true;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!restarted);
+        drop(lock);
+        assert_eq!(std::fs::read(&core).unwrap(), b"new");
     }
 }

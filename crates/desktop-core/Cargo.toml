@@ -1,12 +1,15 @@
 [package]
 name = "singboard-desktop-core"
-version = "5.2.3"
+version = "5.2.10"
 edition = "2024"
 publish = false
 description = "Business logic of the desktop panels"
 
 [lib]
 name = "desktop_core"
+
+[dev-dependencies]
+tempfile = "3"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

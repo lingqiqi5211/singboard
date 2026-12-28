@@ -142,16 +142,6 @@ class _SetupWizardOverlayState extends State<SetupWizardOverlay> {
     });
     try {
       final dir = await configDirectory();
-      if (_rootMode) {
-        await configRequest(dir, 'tool', {
-          'action': 'root_enable',
-          'values': {'workdir': workDir},
-        });
-        await configRequest(dir, 'tool', {
-          'action': 'root_detect',
-          'values': {'workdir': workDir},
-        });
-      }
       final apis = (widget.preferences['clashApis'] as List? ?? [])
           .cast<Map<String, dynamic>>();
       final active = apis
@@ -354,15 +344,16 @@ class _SetupWizardOverlayState extends State<SetupWizardOverlay> {
                                         vertical: 3,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: c.primarySoft,
+                                        color: c.fill,
                                         borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(color: c.hairline, width: 0.6),
                                       ),
                                       child: Text(
                                         '从文件导入',
                                         style: TextStyle(
                                           fontSize: 11,
                                           fontWeight: FontWeight.w500,
-                                          color: c.selectionInk,
+                                          color: c.ink,
                                         ),
                                       ),
                                     ),

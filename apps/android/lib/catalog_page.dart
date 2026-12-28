@@ -1,14 +1,46 @@
 import 'dart:async';
-import 'dart:io' show InternetAddress, InternetAddressType;
+import 'dart:io' show InternetAddress;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'glass_ui.dart';
 import 'native_stream.dart';
+import 'rule_lookup.dart';
 import 'config_page.dart' show configDirectory;
 
 typedef Item = Map<String, dynamic>;
+
+const int providerUpdateConcurrency = 6;
+
+Future<void> runProviderUpdatePool(
+  List<String> names, {
+  int concurrency = providerUpdateConcurrency,
+  required Future<void> Function(String name) task,
+  required void Function(String name, Object? error) onItemDone,
+  required bool Function() isCancelled,
+}) async {
+  if (names.isEmpty) return;
+  var nextIndex = 0;
+  final limit = concurrency < 1 ? 1 : concurrency;
+  final workerCount = names.length < limit ? names.length : limit;
+  Future<void> worker() async {
+    while (!isCancelled()) {
+      if (nextIndex >= names.length) return;
+      final name = names[nextIndex++];
+      Object? err;
+      try {
+        await task(name);
+      } catch (e) {
+        err = e;
+      }
+      if (isCancelled()) return;
+      onItemDone(name, err);
+    }
+  }
+
+  await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+}
 
 DateTime? _parseUpdatedAt(dynamic raw) {
   final iso = raw?.toString().trim() ?? '';
@@ -40,6 +72,82 @@ int? serverDelayOfNode(Item node) {
     }
   }
   return null;
+}
+
+List<(String, String)> changedGroupSelections(List<Item> prev, List<Item> next) {
+  final previous = <String, String>{
+    for (final g in prev)
+      if ((g['name']?.toString() ?? '').isNotEmpty)
+        g['name'].toString(): g['now']?.toString() ?? '',
+  };
+  final changed = <(String, String)>[];
+  for (final g in next) {
+    final name = g['name']?.toString() ?? '';
+    final now = g['now']?.toString() ?? '';
+    if (name.isEmpty || now.isEmpty) continue;
+    final old = previous[name];
+    if (old != null && old != now) {
+      changed.add((name, now));
+    }
+  }
+  return changed;
+}
+
+class CatalogReads {
+  int _generation = 0;
+  bool _inflight = false;
+  bool _pending = false;
+
+  int beginLoad() {
+    _inflight = true;
+    _pending = false;
+    return ++_generation;
+  }
+
+  int? beginPoll() {
+    if (_inflight) {
+      _pending = true;
+      return null;
+    }
+    return beginLoad();
+  }
+
+  bool current(int revision) => revision == _generation;
+
+  bool finish(int revision) {
+    if (!current(revision)) return false;
+    _inflight = false;
+    final pending = _pending;
+    _pending = false;
+    return pending;
+  }
+
+  void reset() {
+    _generation++;
+    _inflight = false;
+    _pending = false;
+  }
+}
+
+bool catalogItemsEqual(dynamic a, dynamic b) {
+  if (identical(a, b)) return true;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!catalogItemsEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (!b.containsKey(key) || !catalogItemsEqual(a[key], b[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a == b;
 }
 
 void reconcileLoadedDelays({
@@ -258,7 +366,7 @@ class CatalogPage extends StatefulWidget {
   State<CatalogPage> createState() => _CatalogPageState();
 }
 
-class _CatalogPageState extends State<CatalogPage> {
+class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   static const _fieldLabels = <String, String>{
     'domain': '域名',
     'domain_suffix': '域名后缀',
@@ -415,6 +523,7 @@ class _CatalogPageState extends State<CatalogPage> {
 
   void _resetTesting() {
     testGeneration++;
+    _batches.clear();
     testingGroups.clear();
     testingProviders.clear();
     testingNodes.clear();
@@ -423,19 +532,27 @@ class _CatalogPageState extends State<CatalogPage> {
   Timer? undoTimer;
   Timer? ruleTimer;
   Timer? ageTimer;
+  Timer? pollTimer;
+  bool _appPaused = false;
+  final _reads = CatalogReads();
   int matchRevision = 0;
-  Set<String> matched = {};
+  final _ruleRevision = ValueNotifier(0);
+  Map<String, bool> matched = {};
+  Map<Item, Map<String, bool>> relations = {};
+  Map<Item, bool?> decisions = {};
+  Map<Item, List<String>> references = {};
   final togglingRules = <String>{};
   String matchError = '';
   bool matching = false;
-  bool get readable => widget.preferences['nativeRootEnabled'] == true;
+  bool get readable => usesLocalRoot(widget.endpoint, widget.preferences);
 
   bool providers = false, busy = false, sortByLatency = false;
   final updatingProviders = <String>{};
   (int, int)? updatingAllProviders;
   int providerUpdateGeneration = 0;
+  bool _providerRefreshInflight = false;
+  bool _providerRefreshPending = false;
   bool preExpanded = false;
-  int generation = 0;
   String query = '', error = '';
 
   void _syncTabMeta() {
@@ -468,6 +585,7 @@ class _CatalogPageState extends State<CatalogPage> {
     query = '';
     _searchCtrl.clear();
     _syncAgeTimer();
+    _syncPollTimer();
     if (!widget.proxies) scheduleMatch();
     final target = providers ? _providerScrollOffset : _mainScrollOffset;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -484,10 +602,48 @@ class _CatalogPageState extends State<CatalogPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final life = WidgetsBinding.instance.lifecycleState;
+    _appPaused = life == AppLifecycleState.paused ||
+        life == AppLifecycleState.hidden ||
+        life == AppLifecycleState.detached;
     providers = widget.showProviders;
     sortByLatency = widget.preferences['proxySortLatency'] == true;
     expanded.addAll((widget.preferences['expandedProxyGroups'] as List? ?? []).whereType<String>());
     if (widget.enabled) load();
+    _syncPollTimer();
+  }
+
+  void _syncPollTimer() {
+    pollTimer?.cancel();
+    pollTimer = null;
+    if (!mounted || _appPaused || !widget.enabled || !widget.active || providers) {
+      return;
+    }
+    final interval = widget.proxies
+        ? const Duration(seconds: 3)
+        : const Duration(seconds: 5);
+    pollTimer = Timer.periodic(interval, (_) {
+      unawaited(_refreshItemsSilent());
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (!_appPaused) return;
+      _appPaused = false;
+      _syncPollTimer();
+      if (widget.enabled && widget.active && !providers) {
+        unawaited(_refreshItemsSilent());
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      if (_appPaused) return;
+      _appPaused = true;
+      _syncPollTimer();
+    }
   }
 
   void _syncAgeTimer() {
@@ -524,17 +680,34 @@ class _CatalogPageState extends State<CatalogPage> {
         widget.endpoint != old.endpoint || widget.secret != old.secret;
     if (endpointChanged || widget.reconnectGeneration != old.reconnectGeneration) {
       _resetTesting();
+      _reads.reset();
       togglingRules.clear();
       providerUpdateGeneration++;
       updatingProviders.clear();
       updatingAllProviders = null;
+      _providerRefreshInflight = false;
+      _providerRefreshPending = false;
       if (endpointChanged) {
+        ruleTimer?.cancel();
+        matchRevision++;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _ruleRevision.value++;
+        });
+        matched = {};
+        relations = {};
+        decisions = {};
+        references = {};
+        matching = false;
+        matchError = '';
         delays.clear();
         _failedDelayBaselines.clear();
         v6Nodes.clear();
       }
     }
-    if (widget.enabled && !old.enabled) {
+    if (readable != usesLocalRoot(old.endpoint, old.preferences)) {
+      scheduleMatch();
+    }
+    if (widget.enabled && (!old.enabled || endpointChanged)) {
       load();
     } else if (widget.enabled &&
         widget.reconnectGeneration != old.reconnectGeneration) {
@@ -548,20 +721,127 @@ class _CatalogPageState extends State<CatalogPage> {
     if (widget.active != old.active) {
       _syncAgeTimer();
     }
+    if (widget.enabled != old.enabled ||
+        widget.active != old.active ||
+        widget.showProviders != old.showProviders ||
+        endpointChanged ||
+        widget.reconnectGeneration != old.reconnectGeneration) {
+      _syncPollTimer();
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     undoTimer?.cancel();
     ruleTimer?.cancel();
     ageTimer?.cancel();
+    pollTimer?.cancel();
+    _ruleRevision.dispose();
     _scrollCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
 
+  void _prepareLoadedItems(List<Item> next) {
+    if (widget.proxies) {
+      final urls = widget.preferences['groupTestUrls'] as Map?;
+      for (final group in next) {
+        final url =
+            urls?[group['name']] ?? widget.preferences['latencyTestUrl'];
+        if (url is String && url.isNotEmpty) group['test_url'] = url;
+      }
+    } else if (togglingRules.isNotEmpty) {
+      final pending = <String, bool>{
+        for (final item in items)
+          if (togglingRules.contains(_ruleUuid(item)))
+            _ruleUuid(item): _isRuleDisabled(item),
+      };
+      for (final item in next) {
+        final u = _ruleUuid(item);
+        if (pending.containsKey(u)) item['disabled'] = pending[u];
+      }
+    }
+  }
+
+  bool _applyLoadedProxies(List<Item> next, List<Item> nextProviders) {
+    final changedSelections = changedGroupSelections(items, next);
+    for (final (gName, _) in changedSelections) {
+      for (final ancestor in _ancestorGroupNamesIn(next, gName)) {
+        if (!_isNodeTesting(ancestor)) {
+          delays.remove(ancestor);
+          _failedDelayBaselines.remove(ancestor);
+        }
+      }
+    }
+    items = next;
+    reconcileLoadedDelays(
+      delays: delays,
+      failedBaselines: _failedDelayBaselines,
+      groups: next,
+      providers: nextProviders,
+      isTesting: _isNodeTesting,
+    );
+    for (final (gName, now) in changedSelections) {
+      for (final g in items) {
+        if (g['name']?.toString() == gName) {
+          _syncGroupSelectionDelay(g, now);
+          break;
+        }
+      }
+    }
+    return changedSelections.isNotEmpty;
+  }
+
+  Future<void> _refreshItemsSilent() async {
+    if (!mounted || !widget.enabled || !widget.active || providers) return;
+    final revision = _reads.beginPoll();
+    if (revision == null) return;
+    final ep = widget.endpoint;
+    final sec = widget.secret;
+    try {
+      final op = widget.proxies ? 'proxies' : 'rules';
+      final response = await clashRequest(ep, sec, op);
+      if (!mounted ||
+          !_reads.current(revision) ||
+          ep != widget.endpoint ||
+          sec != widget.secret) {
+        return;
+      }
+      final next = ((widget.proxies ? response : response['rules']) as List)
+          .cast<Item>();
+      _prepareLoadedItems(next);
+      if (widget.proxies) {
+        final selectionChanged =
+            changedGroupSelections(items, next).isNotEmpty;
+        if (!catalogItemsEqual(items, next) ||
+            selectionChanged ||
+            error.isNotEmpty) {
+          setState(() {
+            _applyLoadedProxies(next, providerItems);
+            error = '';
+          });
+          _syncTabMeta();
+          if (selectionChanged) {
+            widget.onProxyChanged?.call();
+          }
+        }
+      } else if (!catalogItemsEqual(items, next) || error.isNotEmpty) {
+        setState(() {
+          items = next;
+          error = '';
+        });
+        _syncTabMeta();
+        _rulesChanged();
+      }
+    } catch (_) {
+    } finally {
+      if (_reads.finish(revision)) unawaited(_refreshItemsSilent());
+    }
+  }
+
   Future<void> load({bool silent = false}) async {
-    final revision = ++generation;
+    final revision = _reads.beginLoad();
     if (!silent) {
       setState(() {
         busy = true;
@@ -571,17 +851,10 @@ class _CatalogPageState extends State<CatalogPage> {
     try {
       final op = widget.proxies ? 'proxies' : 'rules';
       final response = await clashRequest(widget.endpoint, widget.secret, op);
-      if (!mounted || revision != generation) return;
+      if (!mounted || !_reads.current(revision)) return;
       final next = ((widget.proxies ? response : response['rules']) as List)
           .cast<Item>();
-      if (widget.proxies) {
-        final urls = widget.preferences['groupTestUrls'] as Map?;
-        for (final group in next) {
-          final url =
-              urls?[group['name']] ?? widget.preferences['latencyTestUrl'];
-          if (url is String && url.isNotEmpty) group['test_url'] = url;
-        }
-      }
+      _prepareLoadedItems(next);
       List<Item> nextProviders = providerItems;
       var providerApiReady = providersAvailable;
       try {
@@ -602,28 +875,13 @@ class _CatalogPageState extends State<CatalogPage> {
           providerApiReady = false;
         }
       }
-      if (!mounted || revision != generation) return;
+      if (!mounted || !_reads.current(revision)) return;
+      var selectionChanged = false;
       setState(() {
-        if (!widget.proxies && togglingRules.isNotEmpty) {
-          final pending = <String, bool>{
-            for (final item in items)
-              if (togglingRules.contains(_ruleUuid(item)))
-                _ruleUuid(item): _isRuleDisabled(item),
-          };
-          for (final item in next) {
-            final u = _ruleUuid(item);
-            if (pending.containsKey(u)) item['disabled'] = pending[u];
-          }
-        }
-        items = next;
         if (widget.proxies) {
-          reconcileLoadedDelays(
-            delays: delays,
-            failedBaselines: _failedDelayBaselines,
-            groups: next,
-            providers: nextProviders,
-            isTesting: _isNodeTesting,
-          );
+          selectionChanged = _applyLoadedProxies(next, nextProviders);
+        } else {
+          items = next;
         }
         providerItems = nextProviders;
         providersAvailable = providerApiReady;
@@ -636,47 +894,77 @@ class _CatalogPageState extends State<CatalogPage> {
       });
       _syncTabMeta();
       _syncAgeTimer();
-      if (!widget.proxies && query.isNotEmpty) scheduleMatch();
+      _syncPollTimer();
+      if (selectionChanged) {
+        widget.onProxyChanged?.call();
+      }
+      if (!widget.proxies) _rulesChanged();
     } catch (e) {
-      if (mounted && revision == generation && !silent) {
+      if (mounted && _reads.current(revision) && !silent) {
         setState(() {
           items = [];
           error = e.toString();
         });
+        if (!widget.proxies) _rulesChanged();
       }
     } finally {
-      if (mounted && revision == generation && !silent) {
+      if (mounted && _reads.current(revision) && busy) {
         setState(() => busy = false);
       }
+      if (_reads.finish(revision)) unawaited(_refreshItemsSilent());
     }
+  }
+
+  void _rulesChanged() {
+    if (query.isNotEmpty) scheduleMatch();
+    _ruleRevision.value++;
   }
 
   void scheduleMatch() {
     final revision = ++matchRevision;
     ruleTimer?.cancel();
     final q = query;
-    final parts = q.split('/');
-    final addr = InternetAddress.tryParse(parts.first);
-    final prefix = parts.length == 2 ? int.tryParse(parts.last) : null;
-    final isIp = addr != null && (parts.length == 1 ||
-        (parts.length == 2 && prefix != null && prefix >= 0 && prefix <= addr.rawAddress.length * 8));
-    final isDomain = RegExp(r'^(?:[a-z0-9_-]+\.)+[a-z0-9-]{2,}\.?$', caseSensitive: false).hasMatch(q);
-    final lookup = !widget.proxies && readable && q.isNotEmpty && (providers || isIp || isDomain) && providerItems.isNotEmpty;
+    final lookup = !widget.proxies && q.isNotEmpty &&
+        ((providers && readable && providerItems.isNotEmpty) || _isLookupQuery(q));
     setState(() {
       matched = {};
+      relations = {};
+      decisions = {};
+      references = {};
       matchError = '';
       matching = lookup;
     });
     if (!lookup) return;
-    final tags = providerItems.map((p) => p['name']).whereType<String>().toList();
+    final local = readable;
+    final rules = providers ? <Item>[] : items.toList();
+    final tags = local ? providerItems.map((p) => p['name']).whereType<String>().toList() : <String>[];
     ruleTimer = Timer(const Duration(milliseconds: 400), () async {
       try {
-        final r = await configRequest(await configDirectory(), 'rule_matches', {'tags': tags, 'query': q}) as Item;
+        final r = await configRequest(await configDirectory(), 'rule_matches', {
+          'tags': tags,
+          'query': q,
+          'remote': !local,
+          'rules': rules.map((rule) => {
+            'payload': rule['payload'],
+            'condition': rule['condition'],
+            'rule_set_ip_cidr_match_source': rule['rule_set_ip_cidr_match_source'],
+          }).toList(),
+        }) as Item;
         if (!mounted || revision != matchRevision) return;
+        final next = ruleDecisions(rules, r['decisions'] as List);
+        final tagsByRule = ruleReferences(rules, r['references'] as List);
+        final nextRelations = ruleRelations(rules, r['relations'] as List);
         setState(() {
-          matched = (r['hits'] as List).cast<String>().toSet();
+          decisions = next;
+          references = tagsByRule;
+          relations = nextRelations;
+          matched = {
+            for (final tag in (r['hits'] as List).cast<String>()) tag: true,
+            for (final tag in (r['misses'] as List).cast<String>()) tag: false,
+          };
           matchError = (r['errors'] as List).join('\n');
         });
+        _ruleRevision.value++;
       } catch (e) {
         if (mounted && revision == matchRevision) setState(() => matchError = e.toString());
       } finally {
@@ -742,23 +1030,51 @@ class _CatalogPageState extends State<CatalogPage> {
 
   void inspectRule(int index, Item rule) {
     final uuid = _ruleUuid(rule);
-    final providerCounts = <String, int>{
-      for (final p in providerItems)
-        if (p['name'] is String)
-          p['name'] as String: (p['ruleCount'] as num?)?.toInt() ?? 0,
-    };
+    if (togglingRules.contains(uuid)) return;
+    final endpoint = widget.endpoint;
+    final secret = widget.secret;
+    int? currentIndex() => mounted && endpoint == widget.endpoint && secret == widget.secret
+        ? inspectedRuleIndex(items, index, uuid)
+        : null;
+    Widget? last;
     showGlassDialog<void>(
       context: context,
-      builder: (_) => _RuleInspectDialog(
-        index: index,
-        rule: rule,
-        clauses: _parseClauses(rule),
-        action: _parseAction(rule),
-        providerCounts: providerCounts,
-        readable: readable,
-        onOpenProvider: rulesTool,
-        initialToggling: uuid.isNotEmpty && togglingRules.contains(uuid),
-        onToggleRule: uuid.isEmpty ? null : () => toggleRule(rule),
+      builder: (_) => ValueListenableBuilder<int>(
+        valueListenable: _ruleRevision,
+        builder: (context, _, _) {
+          final i = currentIndex();
+          if (i == null) {
+            final route = ModalRoute.of(context);
+            if (route?.isCurrent == true) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (context.mounted && route!.isCurrent && currentIndex() == null) {
+                  Navigator.of(context).pop();
+                }
+              });
+            }
+            return last ?? const SizedBox.shrink();
+          }
+          final current = items[i];
+          final dialog = _RuleInspectDialog(
+            index: i,
+            rule: current,
+            clauses: _parseClauses(current),
+            action: _parseAction(current),
+            providerCounts: {
+              for (final p in providerItems)
+                if (p['name'] is String)
+                  p['name'] as String: (p['ruleCount'] as num?)?.toInt() ?? 0,
+            },
+            readable: readable,
+            onOpenProvider: rulesTool,
+            onToggleRule: uuid.isEmpty ? null : () async {
+              final target = currentIndex();
+              if (target != null) await toggleRule(items[target]);
+            },
+          );
+          last = dialog;
+          return dialog;
+        },
       ),
     );
   }
@@ -797,6 +1113,48 @@ class _CatalogPageState extends State<CatalogPage> {
     }
   }
 
+  Future<void> _refreshProvidersCoalesced(
+    int runGen,
+    String endpoint,
+    String secret,
+  ) async {
+    if (_providerRefreshInflight) {
+      _providerRefreshPending = true;
+      return;
+    }
+    _providerRefreshInflight = true;
+    _providerRefreshPending = false;
+    try {
+      final provResp = await clashRequest(
+        endpoint,
+        secret,
+        widget.proxies ? 'proxy_providers' : 'rule_providers',
+      );
+      if (!mounted || runGen != providerUpdateGeneration) return;
+      final source = provResp['providers'] as Map<String, dynamic>? ?? {};
+      final nextProviders = [
+        for (final entry in source.entries)
+          {...entry.value as Item, 'name': entry.key},
+      ];
+      final providerApiReady = !widget.proxies || nextProviders.isNotEmpty;
+      setState(() {
+        providerItems = nextProviders;
+        providersAvailable = providerApiReady;
+      });
+      _syncTabMeta();
+      _syncAgeTimer();
+    } catch (_) {
+    } finally {
+      if (mounted && runGen == providerUpdateGeneration) {
+        _providerRefreshInflight = false;
+        if (_providerRefreshPending) {
+          _providerRefreshPending = false;
+          unawaited(_refreshProvidersCoalesced(runGen, endpoint, secret));
+        }
+      }
+    }
+  }
+
   Future<void> updateAllProviders() async {
     if (updatingAllProviders != null || updatingProviders.isNotEmpty) return;
     final names = _updatableProviderNames();
@@ -807,28 +1165,38 @@ class _CatalogPageState extends State<CatalogPage> {
     final op = widget.proxies ? 'update_proxy_provider' : 'update_rule_provider';
     final total = names.length;
     var done = 0;
+    var anySucceeded = false;
     setState(() {
       updatingAllProviders = (0, total);
       updatingProviders.addAll(names);
     });
     final failures = <String>[];
     try {
-      for (final name in names) {
-        if (!mounted || runGen != providerUpdateGeneration) return;
-        try {
-          await clashRequest(endpoint, secret, op, {'name': name});
-        } catch (e) {
-          failures.add('$name · $e');
-        }
-        if (!mounted || runGen != providerUpdateGeneration) return;
-        done++;
-        setState(() {
-          updatingProviders.remove(name);
-          updatingAllProviders = (done, total);
-        });
-      }
+      await runProviderUpdatePool(
+        names,
+        task: (name) => clashRequest(endpoint, secret, op, {'name': name}),
+        onItemDone: (name, err) {
+          if (err != null) {
+            failures.add('$name · $err');
+          } else {
+            anySucceeded = true;
+          }
+          done++;
+          setState(() {
+            updatingProviders.remove(name);
+            updatingAllProviders = (done, total);
+          });
+          if (err == null) {
+            unawaited(_refreshProvidersCoalesced(runGen, endpoint, secret));
+          }
+        },
+        isCancelled: () => !mounted || runGen != providerUpdateGeneration,
+      );
       if (mounted && runGen == providerUpdateGeneration) {
-        await load(silent: true);
+        if (anySucceeded) {
+          _providerRefreshPending = false;
+          await load(silent: true);
+        }
         if (failures.isNotEmpty &&
             mounted &&
             runGen == providerUpdateGeneration) {
@@ -876,9 +1244,24 @@ class _CatalogPageState extends State<CatalogPage> {
     }
   }
 
+  final _batches = <(bool, String), Set<String>>{};
+
+  void _cancelBatch(bool provider, String name) {
+    final pending = _batches.remove((provider, name));
+    if (pending == null) return;
+    setState(() {
+      for (final node in pending) {
+        _unmarkNodeTesting(node);
+      }
+      (provider ? testingProviders : testingGroups).remove(name);
+      if (!provider) _releaseOrder(name);
+    });
+  }
+
   Future<void> testGroup(Item group) async {
     final gName = group['name'].toString();
     if (testingGroups.containsKey(gName)) return;
+    final isAuto = (group['kind']?.toString() ?? '').toLowerCase() != 'selector';
     final rawNodes = (group['nodes'] as List? ?? []).cast<Item>();
     final seen = <String>{};
     final nodes = <String>[];
@@ -888,11 +1271,13 @@ class _CatalogPageState extends State<CatalogPage> {
       if (name.isNotEmpty && seen.add(name)) nodes.add(name);
     }
     if (nodes.isEmpty) return;
+    final url = group['test_url']?.toString() ?? '';
     _holdOrder(group);
     await _testNodesBatch(
+      auto: isAuto,
       isProvider: false,
       target: gName,
-      url: group['test_url']?.toString() ?? '',
+      url: url,
       nodes: nodes,
     );
   }
@@ -922,11 +1307,14 @@ class _CatalogPageState extends State<CatalogPage> {
   }
 
   Future<void> _testNodesBatch({
+    bool auto = false,
     required bool isProvider,
     required String target,
     required String url,
     required List<String> nodes,
   }) async {
+    final key = (isProvider, target);
+    final pending = _batches[key] = nodes.toSet();
     const concurrency = 8;
     final runGen = testGeneration;
     final ipv6 = widget.preferences['ipv6TestEnabled'] == true;
@@ -937,17 +1325,43 @@ class _CatalogPageState extends State<CatalogPage> {
         testingGroups[target] = (0, nodes.length);
       }
       for (final node in nodes) {
-        _prepareNodeTestDelay(node);
-        v6Nodes.remove(node);
         _markNodeTesting(node);
       }
     });
+    bool current() => mounted && runGen == testGeneration && identical(_batches[key], pending);
+    if (auto) {
+      try {
+        final result = await clashRequest(widget.endpoint, widget.secret, 'group_delay', {
+          'name': target,
+          'url': url,
+          'ipv6': ipv6,
+        });
+        if (!current()) return;
+        if (result is Map) {
+          final latencies = result['latencies'] ?? result;
+          final reachability = result['ipv6'];
+          setState(() {
+            for (final name in nodes) {
+              final delay = latencies is Map ? latencies[name] : null;
+              final v6 = reachability is Map ? reachability[name] : null;
+              if (delay is! num || (ipv6 && v6 is! num)) continue;
+              _recordDelay(name, delay.toInt(), ipv6: v6 is num ? v6 > 0 : null);
+              _unmarkNodeTesting(name);
+              pending.remove(name);
+            }
+            testingGroups[target] = (nodes.length - pending.length, nodes.length);
+          });
+        }
+      } catch (_) {}
+    }
+    if (!current()) return;
+    final missing = pending.toList();
     var cursor = 0;
-    final workers = nodes.length < concurrency ? nodes.length : concurrency;
+    final workers = missing.length < concurrency ? missing.length : concurrency;
     Future<void> worker() async {
-      while (mounted && runGen == testGeneration) {
-        if (cursor >= nodes.length) break;
-        final nodeName = nodes[cursor++];
+      while (current()) {
+        if (cursor >= missing.length) break;
+        final nodeName = missing[cursor++];
         var delay = 0;
         bool? v6 = ipv6 ? false : null;
         try {
@@ -961,9 +1375,10 @@ class _CatalogPageState extends State<CatalogPage> {
             if (value['ipv6'] case final bool b) v6 = b;
           }
         } catch (_) {}
-        if (!mounted || runGen != testGeneration) break;
+        if (!current()) break;
         setState(() {
           _recordDelay(nodeName, delay, ipv6: v6);
+          pending.remove(nodeName);
           _unmarkNodeTesting(nodeName);
           final map = isProvider ? testingProviders : testingGroups;
           final current = map[target];
@@ -973,7 +1388,8 @@ class _CatalogPageState extends State<CatalogPage> {
     }
 
     await Future.wait(List.generate(workers, (_) => worker()));
-    if (!mounted || runGen != testGeneration) return;
+    if (!current()) return;
+    _batches.remove(key);
     setState(() {
       if (isProvider) {
         testingProviders.remove(target);
@@ -982,6 +1398,9 @@ class _CatalogPageState extends State<CatalogPage> {
         _releaseOrder(target);
       }
     });
+    if (!isProvider) {
+      unawaited(_refreshItemsSilent());
+    }
   }
 
   Future<void> testNode(String testUrl, String nodeName, {Item? group}) async {
@@ -1022,6 +1441,9 @@ class _CatalogPageState extends State<CatalogPage> {
           _unmarkNodeTesting(nodeName);
           if (group != null) _releaseOrder(group['name'].toString());
         });
+        if (group != null) {
+          unawaited(_refreshItemsSilent());
+        }
       }
     }
   }
@@ -1063,7 +1485,7 @@ class _CatalogPageState extends State<CatalogPage> {
     return result;
   }
 
-  List<String> _ancestorGroupNames(String groupName) {
+  List<String> _ancestorGroupNamesIn(List<Item> source, String groupName) {
     final visited = <String>{groupName};
     final queue = <String>[groupName];
     final result = <String>[groupName];
@@ -1071,7 +1493,7 @@ class _CatalogPageState extends State<CatalogPage> {
     var idx = 0;
     while (idx < queue.length) {
       final target = queue[idx++];
-      for (final g in items) {
+      for (final g in source) {
         if (g['now']?.toString() == target) {
           final gName = g['name']?.toString() ?? '';
           if (gName.isNotEmpty && visited.add(gName)) {
@@ -1083,6 +1505,9 @@ class _CatalogPageState extends State<CatalogPage> {
     }
     return result;
   }
+
+  List<String> _ancestorGroupNames(String groupName) =>
+      _ancestorGroupNamesIn(items, groupName);
 
   int? _serverDelayByName(String name) {
     for (final group in items) {
@@ -1150,6 +1575,7 @@ class _CatalogPageState extends State<CatalogPage> {
     final ipv6Enabled = widget.preferences['ipv6TestEnabled'] == true;
     final isV6 = v6Nodes.contains(nodeName);
     for (final target in _ancestorGroupNames(gName)) {
+      if (_isNodeTesting(target)) continue;
       if (delay == 0) {
         if (!_failedDelayBaselines.containsKey(target)) {
           final cached = delays[target];
@@ -1272,19 +1698,8 @@ class _CatalogPageState extends State<CatalogPage> {
     return (c.dangerSoft, c.dangerInk);
   }
 
-  List<String> _splitRawValues(String raw) {
-    if (raw.startsWith('[') && raw.endsWith(']')) {
-      return raw
-          .substring(1, raw.length - 1)
-          .split(RegExp(r'\s+'))
-          .where((s) => s.isNotEmpty)
-          .toList();
-    }
-    return [raw];
-  }
-
   _ClausePart _itemToClause(String key, String raw, bool negated) {
-    final list = _splitRawValues(raw);
+    final list = splitRuleValues(raw, key: key);
     if (key == 'rule_set') {
       return _ClausePart.sets(
         negated: negated,
@@ -1322,7 +1737,7 @@ class _CatalogPageState extends State<CatalogPage> {
     );
   }
 
-  List<_ClausePart> _termToClauses(String term) {
+  List<_ClausePart> _termToClauses(String term, Map<String, bool>? rowRelations) {
     var body = term.trim();
     var negated = false;
     if (body.startsWith('!(') && body.endsWith(')')) {
@@ -1331,37 +1746,35 @@ class _CatalogPageState extends State<CatalogPage> {
     } else if (body.startsWith('(') && body.endsWith(')')) {
       body = body.substring(1, body.length - 1);
     }
-    final matches =
-        RegExp(r'([a-z_]+)=(\[[^\]]*\]|\S+)').allMatches(body).toList();
-    if (matches.isEmpty) {
+    final matches = ruleConditionPattern.allMatches(body).toList();
+    if (matches.isEmpty || splitRuleTerms(body).length > 1) {
       return [_ClausePart.item(negated: negated, values: [body], mono: true)];
     }
     final out = <_ClausePart>[];
-    for (var i = 0; i < matches.length; i++) {
-      if (i > 0) out.add(const _ClausePart.op('且'));
-      out.add(
-        _itemToClause(
-          matches[i].group(1)!,
-          matches[i].group(2)!,
-          negated && i == 0,
-        ),
-      );
+    final grouped = negated && matches.length > 1;
+    if (grouped) out.add(const _ClausePart.op('非（'));
+    bool destination(RegExpMatch m) =>
+        ruleDestinations.contains(m.group(1)) ||
+        (m.group(1) == 'rule_set' && rowRelations?[m.group(2)] == true);
+    final targets = matches.where(destination).toList();
+    final others = matches.where((m) => !destination(m));
+    final wrap = targets.length > 1 && (!grouped || others.isNotEmpty);
+    if (wrap) out.add(const _ClausePart.op('（'));
+    for (final m in targets) {
+      if (m != targets.first) out.add(const _ClausePart.op('或'));
+      out.add(_itemToClause(m.group(1)!, m.group(2)!, negated && !grouped));
     }
-    return out;
-  }
-
-  List<(String?, String)> _splitPayloadTerms(String payload) {
-    final trimmed = payload.trim();
-    if (trimmed.isEmpty) return const [];
-    final parts = trimmed.split(RegExp(r'\s(&&|\|\|)\s'));
-    final ops = RegExp(r'\s(&&|\|\|)\s')
-        .allMatches(trimmed)
-        .map((m) => m.group(1) == '&&' ? '且' : '或')
-        .toList();
-    final out = <(String?, String)>[];
-    for (var i = 0; i < parts.length; i++) {
-      out.add((i == 0 ? null : ops[i - 1], parts[i]));
+    if (wrap) out.add(const _ClausePart.op('）'));
+    for (final m in others) {
+      if (targets.isNotEmpty || m != others.first) {
+        final op = targets.isNotEmpty && m.group(1) == 'rule_set'
+            ? ruleSetOperator(rowRelations, m.group(2)!)
+            : '且';
+        out.add(_ClausePart.op(op));
+      }
+      out.add(_itemToClause(m.group(1)!, m.group(2)!, negated && !grouped));
     }
+    if (grouped) out.add(const _ClausePart.op('）'));
     return out;
   }
 
@@ -1372,9 +1785,9 @@ class _CatalogPageState extends State<CatalogPage> {
     final payload = (rule['payload']?.toString() ?? '').trim();
     if (payload.isEmpty) return const [_ClausePart.allTraffic()];
     final out = <_ClausePart>[];
-    for (final (op, term) in _splitPayloadTerms(payload)) {
+    for (final (op, term) in splitRuleTerms(payload)) {
       if (op != null) out.add(_ClausePart.op(op));
-      out.addAll(_termToClauses(term));
+      out.addAll(_termToClauses(term, relations[rule]));
     }
     return out;
   }
@@ -1397,175 +1810,19 @@ class _CatalogPageState extends State<CatalogPage> {
     ).hasMatch(q);
   }
 
-  bool _isPrivateIp(InternetAddress addr) {
-    final b = addr.rawAddress;
-    if (addr.type == InternetAddressType.IPv4 && b.length == 4) {
-      if (b[0] == 10 || b[0] == 127 || b[0] == 0) return true;
-      if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-      if (b[0] == 192 && b[1] == 168) return true;
-      if (b[0] == 169 && b[1] == 254) return true;
-      if (b[0] == 100 && (b[1] & 0xC0) == 64) return true;
-      if (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255) return true;
-      return false;
-    }
-    if (addr.type == InternetAddressType.IPv6 && b.length == 16) {
-      final allZero = b.every((x) => x == 0);
-      final loopback = b.sublist(0, 15).every((x) => x == 0) && b[15] == 1;
-      final ula = (b[0] & 0xFE) == 0xFC;
-      final linkLocal = b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
-      return allZero || loopback || ula || linkLocal;
-    }
-    return false;
-  }
-
-  bool _ipInCidr(InternetAddress addr, String cidr) {
-    final cut = cidr.indexOf('/');
-    if (cut < 0) {
-      final net = InternetAddress.tryParse(cidr);
-      if (net == null || net.type != addr.type) return false;
-      final a = addr.rawAddress;
-      final n = net.rawAddress;
-      for (var i = 0; i < a.length; i++) {
-        if (a[i] != n[i]) return false;
-      }
-      return true;
-    }
-    final net = InternetAddress.tryParse(cidr.substring(0, cut));
-    final prefix = int.tryParse(cidr.substring(cut + 1));
-    if (net == null || prefix == null || net.type != addr.type) return false;
-    final a = addr.rawAddress;
-    final n = net.rawAddress;
-    final maxBits = a.length * 8;
-    if (prefix < 0 || prefix > maxBits) return false;
-    final fullBytes = prefix ~/ 8;
-    for (var i = 0; i < fullBytes; i++) {
-      if (a[i] != n[i]) return false;
-    }
-    final rem = prefix % 8;
-    if (rem > 0) {
-      final mask = (0xFF << (8 - rem)) & 0xFF;
-      if ((a[fullBytes] & mask) != (n[fullBytes] & mask)) return false;
-    }
-    return true;
-  }
-
-  bool? _evalItemForLookup(String key, String raw, String q, InternetAddress? ip) {
-    final list = _splitRawValues(raw);
-    switch (key) {
-      case 'rule_set':
-        return list.any(matched.contains);
-      case 'domain':
-        if (ip != null) return false;
-        final host = q.replaceFirst(RegExp(r'\.$'), '').toLowerCase();
-        return list.any(
-          (v) => host == v.replaceFirst(RegExp(r'\.$'), '').toLowerCase(),
-        );
-      case 'domain_suffix':
-        if (ip != null) return false;
-        final host = q.replaceFirst(RegExp(r'\.$'), '').toLowerCase();
-        return list.any((v) {
-          final suffix = v
-              .replaceFirst(RegExp(r'^\.'), '')
-              .replaceFirst(RegExp(r'\.$'), '')
-              .toLowerCase();
-          return suffix.isNotEmpty &&
-              (host == suffix || host.endsWith('.$suffix'));
-        });
-      case 'domain_keyword':
-        if (ip != null) return false;
-        final host = q.toLowerCase();
-        return list.any((v) => v.isNotEmpty && host.contains(v.toLowerCase()));
-      case 'ip_cidr':
-        if (ip == null) return null;
-        return list.any((cidr) => _ipInCidr(ip, cidr));
-      case 'ip_is_private':
-        if (ip == null) return null;
-        return _isPrivateIp(ip) == (raw == 'true');
-      case 'ip_version':
-        if (ip == null) return null;
-        return (ip.type == InternetAddressType.IPv4 && raw == '4') ||
-            (ip.type == InternetAddressType.IPv6 && raw == '6');
-      default:
-        return null;
-    }
-  }
-
-  bool? _evalTermForLookup(String term, String q, InternetAddress? ip) {
-    var body = term.trim();
-    var negated = false;
-    if (body.startsWith('!(') && body.endsWith(')')) {
-      negated = true;
-      body = body.substring(2, body.length - 1);
-    } else if (body.startsWith('(') && body.endsWith(')')) {
-      body = body.substring(1, body.length - 1);
-    }
-    final matches =
-        RegExp(r'([a-z_]+)=(\[[^\]]*\]|\S+)').allMatches(body).toList();
-    if (matches.isEmpty) return null;
-    var allKnown = true;
-    for (final m in matches) {
-      final res = _evalItemForLookup(m.group(1)!, m.group(2)!, q, ip);
-      if (res == false) return negated;
-      if (res == null) allKnown = false;
-    }
-    return allKnown ? !negated : null;
-  }
-
-  bool _evalRuleForLookup(Item rule, String q) {
-    if (rule['condition']?.toString() == '最终回退') return true;
-    final payload = (rule['payload']?.toString() ?? '').trim();
-    if (payload.isEmpty) return true;
-    final host = q.contains('/') ? q.split('/').first : q;
-    final ip = InternetAddress.tryParse(host);
-    bool? acc;
-    for (final (op, term) in _splitPayloadTerms(payload)) {
-      final val = _evalTermForLookup(term, q, ip);
-      if (op == null) {
-        acc = val;
-      } else if (op == '且') {
-        if (acc == false || val == false) {
-          acc = false;
-        } else if (acc == true && val == true) {
-          acc = true;
-        } else {
-          acc = null;
-        }
-      } else {
-        if (acc == true || val == true) {
-          acc = true;
-        } else if (acc == false && val == false) {
-          acc = false;
-        } else {
-          acc = null;
-        }
-      }
-    }
-    return acc == true;
-  }
-
   _RuleTrace? _computeTrace() {
     if (widget.proxies || providers || !_isLookupQuery(query)) return null;
-    int? winner;
-    final passed = <int>{};
-    final shadowed = <int>{};
-    for (var i = 0; i < items.length; i++) {
-      final r = items[i];
-      if (_isRuleDisabled(r)) continue;
-      if (!_evalRuleForLookup(r, query)) continue;
-      final act = _parseAction(r);
-      if (act.kind == 'pass') {
-        if (winner == null) passed.add(i);
-      } else if (winner == null) {
-        winner = i;
-      } else {
-        shadowed.add(i);
-      }
-    }
+    final trace = traceRules(
+      items.length,
+      (i) => _isRuleDisabled(items[i]),
+      (i) => decisions[items[i]],
+      (i) => _parseAction(items[i]).kind == 'pass',
+    );
     return _RuleTrace(
       query: query,
-      winner: winner,
-      passed: passed,
-      shadowed: shadowed,
+      winner: trace.winner,
+      passed: trace.passed,
+      shadowed: trace.shadowed,
       pending: matching,
     );
   }
@@ -1635,15 +1892,9 @@ class _CatalogPageState extends State<CatalogPage> {
 
   Map<String, List<(int, String)>> _ruleProviderUsage() {
     final usage = <String, List<(int, String)>>{};
-    final pat = RegExp(r'rule_set=(\[[^\]]*\]|[^\s\]]+)');
     for (var i = 0; i < items.length; i++) {
       final payload = items[i]['payload']?.toString() ?? '';
-      final tags = <String>{};
-      for (final m in pat.allMatches(payload)) {
-        final raw = m.group(1)!;
-        final body = raw.startsWith('[') ? raw.substring(1, raw.length - 1) : raw;
-        tags.addAll(body.split(RegExp(r'\s+')).where((s) => s.isNotEmpty));
-      }
+      final tags = (references[items[i]] ?? ruleSetTags(payload)).toSet();
       if (tags.isEmpty) continue;
       final act = _parseAction(items[i]);
       for (final tag in tags) {
@@ -1841,32 +2092,13 @@ class _CatalogPageState extends State<CatalogPage> {
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
-                          if (groupProgress != null)
-                            _buildActionPill(
-                              icon: SizedBox.square(
-                                dimension: 11,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.6,
-                                  color: c.selectionInk,
-                                ),
-                              ),
-                              label: '${groupProgress.$1}/${groupProgress.$2}',
-                              c: c,
-                              active: true,
-                              disabled: true,
-                            )
-                          else
-                            _buildActionPill(
-                              icon: PanelIcon(
-                                'bolt',
-                                size: 13,
-                                color: c.ink.withValues(alpha: 0.78),
-                              ),
-                              label: '测速',
-                              c: c,
-                              tooltip: '延迟测试',
-                              onTap: () => testGroup(group),
-                            ),
+                          SpeedtestActionPill(
+                            progress: groupProgress,
+                            tooltip: groupProgress != null ? '取消测速' : '延迟测试',
+                            onTap: groupProgress != null
+                                ? () => _cancelBatch(false, gName)
+                                : () => testGroup(group),
+                          ),
                           const SizedBox(height: 4),
                           Visibility(
                             visible: hasSpeed,
@@ -1951,11 +2183,7 @@ class _CatalogPageState extends State<CatalogPage> {
                         height: tileHeight,
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: selected
-                              ? c.primarySoft
-                              : (c.dark
-                                  ? const Color(0x14FFFFFF)
-                                  : const Color(0x38FFFFFF)),
+                          color: selected ? c.primarySoft : c.tile,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
                             color: selected || testing
@@ -2063,35 +2291,27 @@ class _CatalogPageState extends State<CatalogPage> {
     final fg = active ? c.selectionInk : c.ink;
     Widget pill = Opacity(
       opacity: !active && disabled ? 0.45 : 1.0,
-      child: Material(
-        color: active ? c.primarySoft : c.fill,
-        shape: StadiumBorder(
-          side: BorderSide(
-            color: active ? c.selectionBorder : c.hairline,
-            width: active ? 0.85 : 0.65,
-          ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: disabled ? null : onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                icon,
-                const SizedBox(width: 4.5),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: fg,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
+      child: GlassCapsulePill(
+        fill: active ? c.primarySoft : null,
+        onTap: disabled ? null : onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(9, 4.5, 10, 4.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              icon,
+              const SizedBox(width: 4.5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.2,
+                  fontWeight: FontWeight.w500,
+                  color: fg,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -2165,32 +2385,13 @@ class _CatalogPageState extends State<CatalogPage> {
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (providerProgress != null)
-                            _buildActionPill(
-                              icon: SizedBox.square(
-                                dimension: 11,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.6,
-                                  color: c.selectionInk,
-                                ),
-                              ),
-                              label: '${providerProgress.$1}/${providerProgress.$2}',
-                              c: c,
-                              active: true,
-                              disabled: true,
-                            )
-                          else
-                            _buildActionPill(
-                              icon: PanelIcon(
-                                'bolt',
-                                size: 13,
-                                color: c.ink.withValues(alpha: 0.78),
-                              ),
-                              label: '测速',
-                              c: c,
-                              tooltip: '健康检查',
-                              onTap: () => testProvider(item),
-                            ),
+                          SpeedtestActionPill(
+                            progress: providerProgress,
+                            tooltip: providerProgress != null ? '取消健康检查' : '健康检查',
+                            onTap: providerProgress != null
+                                ? () => _cancelBatch(true, name)
+                                : () => testProvider(item),
+                          ),
                           if (vehicle.toLowerCase() != 'inline') ...[
                             const SizedBox(width: 6),
                             Builder(
@@ -2291,9 +2492,7 @@ class _CatalogPageState extends State<CatalogPage> {
                           height: tileHeight,
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: c.dark
-                                ? const Color(0x14FFFFFF)
-                                : const Color(0x38FFFFFF),
+                            color: c.tile,
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(
                               color: testing ? c.selectionBorder : c.hairline,
@@ -2705,7 +2904,7 @@ class _CatalogPageState extends State<CatalogPage> {
             );
           }
           for (final (short, full) in part.sets) {
-            final isHit = matched.contains(full);
+            final isHit = matched[full] == true;
             final provCount = providerCounts[full];
             final canOpen = readable && provCount != null;
             chips.add(
@@ -3281,15 +3480,12 @@ class _CatalogPageState extends State<CatalogPage> {
     final source = providers ? providerItems : items;
     final shown = source.where((item) {
       if (query.isEmpty) return true;
-      if (!widget.proxies && providers) return matched.contains(item['name']);
+      if (!widget.proxies && providers) {
+        return matched[item['name']] == true ||
+            (item['name']?.toString().toLowerCase().contains(query) ?? false);
+      }
       if (!widget.proxies) {
-        final clauses = _parseClauses(item);
-        if (clauses.any((p) => p.kind == 'sets' && p.sets.any((s) => matched.contains(s.$2)))) {
-          return true;
-        }
-        if (_isLookupQuery(query) && _evalRuleForLookup(item, query)) {
-          return true;
-        }
+        if (ruleVisible(decisions[item], references[item], matched)) return true;
       }
       final values = <dynamic>[
         item['name'],
@@ -3322,7 +3518,7 @@ class _CatalogPageState extends State<CatalogPage> {
                 hint: widget.proxies
                     ? (providers ? '搜索代理提供商' : '搜索节点或代理组')
                     : providers
-                        ? (readable ? '输入域名或 IP，查找命中的规则提供商' : '开启 root 模式后可按域名或 IP 查找')
+                        ? (readable ? '输入域名或 IP，查找命中的规则提供商' : '本机 Root 模式可按域名或 IP 查找')
                         : (readable ? '搜索规则、出站、域名或 IP' : '搜索规则或出站'),
                 value: query,
                 onChanged: (v) {
@@ -3360,51 +3556,26 @@ class _CatalogPageState extends State<CatalogPage> {
                   final disabled = spinning ||
                       updatingProviders.isNotEmpty ||
                       !hasUpdatable;
-                  final fg = spinning ? c.selectionInk : c.ink;
-                  return Opacity(
-                    opacity: !spinning && disabled ? 0.45 : 1.0,
-                    child: GestureDetector(
-                      onTap: disabled ? null : updateAllProviders,
-                      child: GlassControl(
-                        radius: 999,
-                        tint: spinning ? c.primarySoft : null,
-                        borderColor: spinning ? c.selectionBorder : null,
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 32),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 5,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SpinningPanelIcon(
-                                'refresh',
-                                size: 13.5,
-                                color: spinning
-                                    ? c.selectionInk
-                                    : c.ink.withValues(alpha: 0.78),
-                                spinning: spinning,
-                              ),
-                              const SizedBox(width: 5),
-                              Text(
-                                progress != null
-                                    ? '更新中 ${progress.$1}/${progress.$2}'
-                                    : '全部更新',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: fg,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
+                  final label = progress != null
+                      ? '更新中 ${progress.$1}/${progress.$2}'
+                      : '全部更新';
+                  final tip = widget.proxies
+                      ? (spinning ? '正在更新全部代理提供商' : '更新全部代理提供商')
+                      : (spinning ? '正在更新全部规则提供商' : '更新全部规则提供商');
+                  return GlassBackdropActionPill(
+                    icon: SpinningPanelIcon(
+                      'refresh',
+                      size: 13,
+                      color: spinning
+                          ? c.selectionInk
+                          : c.ink.withValues(alpha: 0.78),
+                      spinning: spinning,
                     ),
+                    label: label,
+                    active: spinning,
+                    disabled: disabled,
+                    tooltip: tip,
+                    onTap: updateAllProviders,
                   );
                 },
               ),
@@ -3418,7 +3589,7 @@ class _CatalogPageState extends State<CatalogPage> {
               matchError,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: c.dangerInk),
+              style: TextStyle(fontSize: 12, color: c.muted),
             ),
           ),
         if (busy || matching)
@@ -3432,7 +3603,6 @@ class _CatalogPageState extends State<CatalogPage> {
 
     final hasPlaceholder = error.isNotEmpty || shown.isEmpty;
     final viewPad = MediaQuery.viewPaddingOf(context);
-    final bottomPad = MediaQuery.paddingOf(context).bottom;
     final hasTraceBanner = groupedRulesMode && trace != null && trace.winner != null;
     final listCount = hasPlaceholder
         ? 2
@@ -3443,9 +3613,9 @@ class _CatalogPageState extends State<CatalogPage> {
       controller: _scrollCtrl,
       padding: EdgeInsets.fromLTRB(
         panelGutter(context) + viewPad.left,
-        6,
+        GlassSubpageHeader.totalHeight(context) + 6,
         panelGutter(context) + viewPad.right,
-        120 + bottomPad,
+        GlassBottomNav.clearanceOf(context),
       ),
       itemCount: listCount,
       itemBuilder: (_, index) {
@@ -3580,7 +3750,7 @@ class _RuleDetailState extends State<_RuleDetail> {
   List<Item> entries = [], shown = [];
   List<(String, int)> typeCounts = [];
   String? activeType;
-  String query = '', error = '', match = '';
+  String query = '', error = '', match = '', source = '';
   Timer? timer;
   Timer? ageTimer;
   bool loading = true;
@@ -3659,9 +3829,10 @@ class _RuleDetailState extends State<_RuleDetail> {
   Future<void> load() async {
     setState(() { loading = true; error = ''; });
     try {
-      final rows = await configRequest(await configDirectory(), 'rule_entries', {'tag': name}) as List;
+      final details = await configRequest(await configDirectory(), 'rule_entries', {'tag': name}) as Item;
       if (!mounted) return;
-      entries = _sortEntries(rows.cast<Item>());
+      source = details['source'] as String? ?? '';
+      entries = _sortEntries((details['entries'] as List).cast<Item>());
       typeCounts = _collectTypeCounts(entries);
       activeType = null;
       filter(search.text);
@@ -3698,15 +3869,21 @@ class _RuleDetailState extends State<_RuleDetail> {
     final q = input.trim().toLowerCase();
     setState(() {
       query = q;
-      match = q.isEmpty ? '' : '正在匹配…';
+      match = q.isEmpty ? source : '正在匹配…';
       shown = _computeShown(q, activeType);
     });
     if (q.isEmpty) return;
     timer = Timer(const Duration(milliseconds: 500), () async {
       try {
         final result = await configRequest(await configDirectory(), 'rule_matches', {'tags': [name], 'query': q}) as Item;
-        if (mounted && query == q) setState(() => match = (result['errors'] as List).isNotEmpty
-            ? (result['errors'] as List).first.toString() : (result['hits'] as List).isEmpty ? '未命中' : '命中');
+        if (mounted && query == q) {
+          final lines = [
+            if ((result['hits'] as List).contains(name)) '命中',
+            if ((result['misses'] as List).contains(name)) '未命中',
+            ...(result['errors'] as List).cast<String>(),
+          ];
+          setState(() => match = lines.join('\n'));
+        }
       } catch (e) {
         if (mounted && query == q) setState(() => match = e.toString());
       }
@@ -3826,7 +4003,6 @@ class _RuleInspectDialog extends StatefulWidget {
   final Map<String, int> providerCounts;
   final bool readable;
   final ValueChanged<String> onOpenProvider;
-  final bool initialToggling;
   final Future<void> Function()? onToggleRule;
 
   const _RuleInspectDialog({
@@ -3837,7 +4013,6 @@ class _RuleInspectDialog extends StatefulWidget {
     required this.providerCounts,
     required this.readable,
     required this.onOpenProvider,
-    this.initialToggling = false,
     this.onToggleRule,
   });
 
@@ -3853,7 +4028,13 @@ class _RuleInspectDialogState extends State<_RuleInspectDialog> {
   void initState() {
     super.initState();
     _disabled = widget.rule['disabled'] == true;
-    _toggling = widget.initialToggling;
+    _toggling = false;
+  }
+
+  @override
+  void didUpdateWidget(_RuleInspectDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_toggling) _disabled = widget.rule['disabled'] == true;
   }
 
   Future<void> _handleToggle() async {

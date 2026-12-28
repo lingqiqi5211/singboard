@@ -50,6 +50,7 @@ pub struct ServiceStatus {
     pub exit_code: Option<u32>,
     /// Failure detail reported directly by the resident service daemon.
     pub last_error: Option<String>,
+    pub startup_progress: Option<String>,
 }
 
 impl Default for ServiceStatus {
@@ -62,6 +63,7 @@ impl Default for ServiceStatus {
             memory_bytes: None,
             exit_code: None,
             last_error: None,
+            startup_progress: None,
         }
     }
 }
@@ -186,16 +188,18 @@ impl Global for ServiceStore {}
 
 pub fn init(cx: &mut App) {
     let e = cx.new(|cx: &mut Context<Service>| {
-        let lp = cx.spawn(async move |this, cx| {
-            // Component sync first (may raise UAC), then poll every second. Debug builds embed a
-            // locally built helper, so they skip it unless SINGBOARD_DEV_COMPONENT_SYNC is set.
-            if !cfg!(debug_assertions) || std::env::var_os("SINGBOARD_DEV_COMPONENT_SYNC").is_some() {
-                match backend::service_component_sync().await {
-                    Ok(_) => {}
-                    Err(e) if super::clash::is_elevation_cancelled(&e) => {}
-                    Err(e) => log::warn!("service component sync failed: {e}"),
+        // A legacy service can defer its component upgrade until boot finishes.
+        // Keep status and stop controls available throughout that wait.
+        if !cfg!(debug_assertions) || std::env::var_os("SINGBOARD_DEV_COMPONENT_SYNC").is_some() {
+            cx.spawn(async move |_, _| {
+                if let Err(e) = backend::service_component_sync().await
+                    && !super::clash::is_elevation_cancelled(&e)
+                {
+                    log::warn!("service component sync failed: {e}");
                 }
-            }
+            }).detach();
+        }
+        let lp = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(hidden) = this.update(cx, |s, cx| {
                     s.poll(cx);

@@ -371,23 +371,29 @@ pub async fn perform_core_update(
         files.push((name, hash));
     }
     emit_progress(&*ctx.progress, CORE_PROGRESS_EVENT, "replace", 0, 0);
-    let restarted = crate::service::elevation::request(
+    // Cache the verified executable even if the service cannot update the source copy.
+    let executable_hash = files[0].1.clone();
+    let response = crate::service::elevation::request(
         ctx,
         crate::service::elevation::Operation::UpdateCore {
             service: service_name,
             staging: files_dir,
             target,
             files,
+            stop_core: false,
         },
     )
     .await
-    .map_err(cleanup)?
-    .as_bool()
-    .ok_or("更新进程返回了无效结果")?;
+    .map_err(cleanup)?;
     // 步骤 10：清理
     let _ = std::fs::remove_dir_all(&staging);
 
-    Ok(CoreUpdateResult { version, restarted })
+    let report: crate::service::runtime::UpdateReport = serde_json::from_value(response)
+        .map_err(|e| format!("更新进程返回了无效结果: {e}"))?;
+    if let Some(reason) = report.blocked {
+        return Err(format!("新核心未通过配置校验，已保留原核心。{reason}"));
+    }
+    Ok(CoreUpdateResult { version, restarted: report.restarted, warnings: report.warnings, executable_hash })
 }
 
 #[cfg(test)]

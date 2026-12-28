@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use crate::root::{self, SERVICE_HOME, quote};
 
+use crate::commands::android_files::{backup_script, replacement_script, restore_script};
+
 use super::{
-    AssetTarget, CORE_PROGRESS_EVENT, CoreUpdateInfo, CoreUpdateResult, TargetArch, TargetOs,
-    UPDATE_LOCK, core_asset_hash, emit_progress, prepare_core, verify_archive,
+    AssetTarget, CORE_PROGRESS_EVENT, CoreUpdateInfo, CoreUpdateOutcome, CoreUpdateResult, TargetArch,
+    TargetOs, emit_progress, prepare_core, verify_archive,
 };
 
 pub(super) use crate::root::fs::sha256 as core_file_hash;
@@ -166,111 +168,150 @@ pub(super) fn extract_core_files(
     Err(format!("压缩包内未找到 {}", CORE_NAME))
 }
 
-async fn swap_core(staged: &Path, target: &str) -> Result<(String, bool), String> {
+async fn start_verified() -> Result<(), String> {
     use crate::commands::service;
 
-    if let Some(installed) = service::installed_core_path().await {
-        if installed != target {
-            return Err("所选核心路径与已登记服务不一致，请先在设置中重新识别工作目录".into());
-        }
+    service::start().await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if service::query_status().await?.state != "running" {
+        return Err("未确认核心持续运行，请检查服务日志".into());
     }
+    Ok(())
+}
 
-    let pending = format!("{SERVICE_HOME}/.staging/{CORE_NAME}");
+async fn swap_core(
+    app: &super::UpdateContext,
+    staged: &Path,
+    target: &str,
+    pending: &str,
+    stop_core: bool,
+) -> Result<CoreUpdateOutcome, String> {
+    use crate::commands::service;
+
+    emit_progress(app, CORE_PROGRESS_EVENT, "verify", 0, 0);
     let version_line = root::run_async(format!(
         "set -e\nmkdir -p {stage_dir}\ncp -f {src} {pending}\nchmod 755 {pending}\n{pending} version",
         stage_dir = quote(&format!("{SERVICE_HOME}/.staging")),
         src = quote(&staged.to_string_lossy()),
-        pending = quote(&pending)
+        pending = quote(pending)
     ))
     .await
-    .map_err(|e| format!("下载的核心无法运行: {e}"))?;
-    let version = version_line.lines().next().unwrap_or("unknown").to_string();
-
-    let was_running = service::is_running().await;
-    if was_running {
-        if let Err(e) = service::stop().await {
-            let _ = root::run_async(format!("rm -f {}", quote(&pending))).await;
-            return Err(e);
-        }
-    }
-
-    let backup = format!("{target}.bak");
-    if let Err(e) = root::run_async(format!(
-        "set -e\nmkdir -p \"$(dirname {t})\"\nif [ -f {t} ]; then cp -f {t} {b}; fi\nmv -f {p} {t}\nchmod 755 {t}",
-        t = quote(target),
-        b = quote(&backup),
-        p = quote(&pending)
-    ))
-    .await
-    {
-        let _ = root::run_async(format!("rm -f {}", quote(&pending))).await;
-        if was_running {
-            let _ = service::start().await;
-        }
-        return Err(format!("替换核心失败: {e}"));
-    }
-
-    if !was_running {
-        let _ = root::run_async(format!("rm -f {}", quote(&backup))).await;
-        return Ok((version, false));
-    }
-
-    let started = match service::start().await {
-        Ok(()) => {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            service::is_running().await
-        }
-        Err(_) => false,
+    .map_err(|e| format!("下载的核心无法运行：{e}"))?;
+    let version = super::version_line(&version_line)?;
+    let status = service::query_status().await?;
+    let was_running = match status.state.as_str() {
+        "running" => true,
+        "stopped" | "not_installed" => false,
+        _ => return Err("无法确认原核心状态，已取消替换".into()),
     };
-    if started {
-        let _ = root::run_async(format!("rm -f {}", quote(&backup))).await;
-        return Ok((version, true));
+    let start = was_running && !stop_core;
+    let prefs = crate::settings::Settings::load(&app.directory)?;
+    let selected = (!was_running && prefs.root_install_pending)
+        .then(|| crate::commands::config::Runtime::from_settings(&prefs))
+        .transpose()?;
+    let mut warning = None;
+    if selected.is_some() || status.state != "not_installed" {
+        emit_progress(app, CORE_PROGRESS_EVENT, "check", 0, 0);
+        let check =
+            crate::android_config::check_staged_core(pending.into(), target.into(), selected.as_ref()).await?;
+        match super::accept_config_check(check, was_running, stop_core) {
+            Ok(notice) => warning = notice,
+            Err(reason) => return Ok(CoreUpdateOutcome::Blocked(reason)),
+        }
     }
-
-    let _ = service::stop().await;
-    let _ = root::run_async(format!(
-        "if [ -f {b} ]; then mv -f {b} {t}; chmod 755 {t}; fi",
-        b = quote(&backup),
-        t = quote(target)
-    ))
-    .await;
-    let _ = service::start().await;
-    Err("新核心启动失败，已恢复旧版本".into())
+    if let Some(cancel) = &app.cancel {
+        cancel.lock_for_replace()?;
+    }
+    if service::query_status().await?.state != status.state {
+        return Err("服务状态已改变，请重新更新".into());
+    }
+    emit_progress(app, CORE_PROGRESS_EVENT, "replace", 0, 0);
+    let backup = format!("{target}.bak");
+    let b = quote(&backup);
+    let saved = root::run_async(backup_script(target, &backup, was_running))
+        .await
+        .map_err(|e| format!("备份原核心失败：{e}"))?;
+    if was_running {
+        service::stop().await?;
+    }
+    let replace = root::run_async(replacement_script(target, pending)).await;
+    if let Err(e) = replace {
+        if was_running || saved == "backed_up" {
+            emit_progress(app, CORE_PROGRESS_EVENT, "rollback", 0, 0);
+            root::run_async(restore_script(target, &backup)).await.map_err(|error| {
+                format!("替换失败：{e}。恢复旧版文件失败：{error}")
+            })?;
+        }
+        if was_running {
+            start_verified().await.map_err(|error| format!("替换失败：{e}。重新启动原核心失败：{error}"))?;
+        }
+        return Err(format!("替换核心失败：{e}"));
+    }
+    if !start {
+        if let Some(selected) = selected
+            && warning.is_none()
+            && let Err(error) = crate::android_config::register_installed_core(&app.directory, &selected).await
+        {
+            warning = Some(format!("核心已安装，服务登记失败，请在启动前重新识别工作目录：{error}"));
+        }
+        return Ok(CoreUpdateOutcome::Installed(CoreUpdateResult {
+            version,
+            restarted: false,
+            warning,
+        }));
+    }
+    emit_progress(app, CORE_PROGRESS_EVENT, "restart", 0, 0);
+    if let Err(reason) = start_verified().await {
+        emit_progress(app, CORE_PROGRESS_EVENT, "rollback", 0, 0);
+        service::stop().await.map_err(|e| {
+            format!("新核心启动失败：{reason}。无法停止新核心，旧版备份保留在 {backup}：{e}")
+        })?;
+        root::run_async(restore_script(target, &backup)).await.map_err(|e| {
+            format!("新核心启动失败：{reason}。恢复旧版文件失败：{e}")
+        })?;
+        start_verified().await.map_err(|e| {
+            format!("新核心启动失败：{reason}。已还原文件，但旧核心启动失败：{e}")
+        })?;
+        return Err(format!("新核心启动失败，已恢复旧版本并确认运行：{reason}"));
+    }
+    let _ = root::run_async(format!("rm -f {b}")).await;
+    Ok(CoreUpdateOutcome::Installed(CoreUpdateResult {
+        version,
+        restarted: true,
+        warning: None,
+    }))
 }
 
-pub async fn perform_core_update(
-    app: super::UpdateContext,
+pub(super) async fn install_core(
+    app: &super::UpdateContext,
     info: &CoreUpdateInfo,
     mirror: &Option<String>,
-    singbox_path: String,
-) -> Result<CoreUpdateResult, String> {
-    core_asset_hash(&info.asset_digest)?;
+    target: &str,
+    stop_core: bool,
+) -> Result<CoreUpdateOutcome, String> {
     if !root::enabled() {
         return Err("核心更新需要启用 root 模式".into());
     }
-    let _guard = UPDATE_LOCK
-        .try_lock()
-        .map_err(|_| "更新正在进行中".to_string())?;
-
-    let target = singbox_path.trim().to_string();
-    if target.is_empty() {
-        return Err("请先在服务配置中设置 sing-box 路径".into());
+    crate::commands::config::validate_target(target)?;
+    prepare_core(app, info, mirror).await?;
+    let _operation = crate::commands::service::runtime_operation().await;
+    let prefs = crate::settings::Settings::load(&app.directory)?;
+    if !root::enabled() || !prefs.native_root_enabled || prefs.singbox_path.trim() != target {
+        return Err("核心路径或 Root 模式已变更，请重新检查更新".into());
     }
-
-    let staging = app.directory.join("core-update");
-    let cleanup = |msg: String| {
-        let _ = std::fs::remove_dir_all(&staging);
-        msg
-    };
-
-    prepare_core(&app, info, mirror).await.map_err(cleanup)?;
-
-    emit_progress(&app, CORE_PROGRESS_EVENT, "replace", 0, 0);
-    let staged = staging.join("files").join(CORE_NAME);
-    let result = swap_core(&staged, &target).await;
-    let _ = std::fs::remove_dir_all(&staging);
-    let (version, restarted) = result?;
-    Ok(CoreUpdateResult { version, restarted })
+    let stage = quote(&format!("{SERVICE_HOME}/.staging"));
+    let target_path = quote(target);
+    let pending = root::run_async(format!(
+        "set -e\nmkdir -p {stage}\n[ ! -L {stage} ]\ncase \"$(readlink -f {target_path})\" in \"$(readlink -f {stage})\"/*) exit 1;; esac\nmktemp {stage}/.singboard-update.XXXXXX"
+    )).await?;
+    let pending = pending.trim();
+    if !pending.starts_with(&format!("{SERVICE_HOME}/.staging/.singboard-update.")) || pending.contains('\n') {
+        return Err("无法创建核心更新暂存文件".into());
+    }
+    let staged = app.directory.join("core-update").join("files").join(CORE_NAME);
+    let result = swap_core(app, &staged, target, pending, stop_core).await;
+    let _ = root::run_async(format!("rm -f {}", quote(pending))).await;
+    result
 }
 
 #[cfg(test)]

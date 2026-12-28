@@ -1,7 +1,7 @@
 name: singboard_native
 description: Singboard native Android client
 publish_to: none
-version: 5.2.3+50203
+version: 5.2.10+50210
 environment:
   sdk: ">=3.13.0 <4.0.0"
   flutter: ">=3.47.0"
@@ -21,5 +21,6 @@ flutter:
     - assets/favicon.png
     - assets/glass_grain.png
   shaders:
+    - assets/glass_backdrop.frag
     - assets/glass_lens.frag
     - assets/glass_wallpaper.frag

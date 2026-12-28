@@ -111,7 +111,11 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
           }) ??
           '';
     } catch (e) {
-      message = e is PlatformException ? (e.message ?? e.code) : e.toString();
+      message = e is PlatformException
+          ? (e.message ?? e.code)
+          : e is StateError
+          ? e.message
+          : e.toString();
     } finally {
       timer?.cancel();
       downloadTicket = null;
@@ -239,7 +243,7 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
                               },
                         style: TextButton.styleFrom(
                           padding: EdgeInsets.zero,
-                          foregroundColor: c.selectionInk,
+                          foregroundColor: c.ink,
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -249,7 +253,7 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
                             PanelIcon(
                               'external-link',
                               size: 11,
-                              color: c.selectionInk,
+                              color: c.ink,
                             ),
                           ],
                         ),
@@ -277,7 +281,11 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
                                     });
                                 }
                               },
-                        child: Text(busy && package == null ? '取消下载' : '稍后'),
+                        child: Text(
+                          busy && package == null
+                              ? (cancelling ? '正在取消…' : '取消下载')
+                              : '稍后',
+                        ),
                       ),
                       FilledButton(
                         onPressed: busy ? null : install,
@@ -301,27 +309,107 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
   }
 }
 
-Future<String?> showCoreUpdate(
+class CoreUpdateOutcome {
+  CoreUpdateOutcome.fromReply(Map reply)
+    : text = reply['text'] as String? ?? '',
+      version = reply['version'] as String?,
+      restarted = reply['restarted'] as bool?,
+      warning = reply['warning'] as String?,
+      blocked = reply['blocked'] as String?;
+
+  final String text;
+  final String? version;
+  final bool? restarted;
+  final String? warning;
+  final String? blocked;
+
+  bool get installed => version != null && restarted != null;
+}
+
+class _CoreUpdateDoneBody extends StatelessWidget {
+  const _CoreUpdateDoneBody({
+    required this.version,
+    required this.restarted,
+    required this.warning,
+    required this.onClose,
+  });
+  final String version;
+  final bool restarted;
+  final String? warning;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    final message = version.isEmpty ? '核心已更新' : '已更新到 $version';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '核心更新完成',
+          style: TextStyle(
+            color: c.ink,
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          message,
+          style: TextStyle(fontSize: 14, color: c.ink),
+        ),
+        if (restarted) ...[
+          const SizedBox(height: 6),
+          Text(
+            '核心已自动重启。',
+            style: TextStyle(fontSize: 12, color: c.muted),
+          ),
+        ],
+        if (warning case final String text) ...[
+          const SizedBox(height: 6),
+          Text(text, style: TextStyle(fontSize: 12, color: c.error)),
+        ],
+        const SizedBox(height: 14),
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.end,
+            children: [
+              FilledButton(
+                autofocus: true,
+                onPressed: onClose,
+                child: const Text('完成'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+Future<void> showCoreUpdate(
   BuildContext context, {
   required String dir,
   required String summary,
-  required String target,
   required String ticket,
   required Map<String, String> values,
+  required ValueChanged<CoreUpdateOutcome> onResult,
 }) async {
-  if (_coreUpdateVisible) return null;
+  if (_coreUpdateVisible) return;
   _coreUpdateVisible = true;
   try {
-    return await showGlassDialog<String>(
+    await showGlassDialog<void>(
       context: context,
       barrierDismissible: false,
       requestFocus: true,
       builder: (_) => _CoreUpdateDialog(
         dir: dir,
         summary: summary,
-        target: target,
         ticket: ticket,
         values: values,
+        onResult: onResult,
       ),
     );
   } finally {
@@ -333,15 +421,15 @@ class _CoreUpdateDialog extends StatefulWidget {
   const _CoreUpdateDialog({
     required this.dir,
     required this.summary,
-    required this.target,
     required this.ticket,
     required this.values,
+    required this.onResult,
   });
   final String dir;
   final String summary;
-  final String target;
   final String ticket;
   final Map<String, String> values;
+  final ValueChanged<CoreUpdateOutcome> onResult;
 
   @override
   State<_CoreUpdateDialog> createState() => _CoreUpdateDialogState();
@@ -350,8 +438,15 @@ class _CoreUpdateDialog extends StatefulWidget {
 class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
   bool busy = false;
   bool polling = false;
+  bool cancelling = false;
+  bool cancellable = false;
+  String phase = '';
+  int downloaded = 0;
+  int total = 0;
   String progress = '正在准备核心更新…';
   String error = '';
+  bool blocked = false;
+  CoreUpdateOutcome? completed;
   Timer? timer;
 
   @override
@@ -360,20 +455,56 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
     super.dispose();
   }
 
+  Future<void> _cancel() async {
+    if (!busy || cancelling || !cancellable) return;
+    setState(() => cancelling = true);
+    try {
+      final cancelled = await configRequest(widget.dir, 'cancel_core_update', {
+        'ticket': widget.ticket,
+      });
+      if (mounted && cancelled != true) {
+        setState(() {
+          cancelling = false;
+          cancellable = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          cancelling = false;
+          error = e is StateError ? e.message : e.toString();
+        });
+      }
+    }
+  }
+
   Future<void> _confirm() async {
     if (busy) return;
     setState(() {
       busy = true;
+      cancelling = false;
+      cancellable = false;
+      phase = '';
+      downloaded = 0;
+      total = 0;
       error = '';
       progress = '正在准备核心更新…';
     });
-    timer = Timer.periodic(const Duration(milliseconds: 350), (_) async {
+    timer = Timer.periodic(const Duration(milliseconds: 250), (_) async {
       if (polling) return;
       polling = true;
       try {
-        final text = await configRequest(widget.dir, 'core_progress');
-        if (mounted && busy && text is String && text.isNotEmpty) {
-          setState(() => progress = text);
+        final state = await configRequest(widget.dir, 'core_progress_state');
+        if (mounted && busy && state is Map) {
+          setState(() {
+            final text = state['text'];
+            if (text is String && text.isNotEmpty) progress = text;
+            phase = state['phase'] as String? ?? '';
+            downloaded = (state['downloaded'] as num?)?.toInt() ?? 0;
+            total = (state['total'] as num?)?.toInt() ?? 0;
+            cancellable = state['cancellable'] == true;
+            if (!cancellable) cancelling = false;
+          });
         }
       } catch (_) {
         timer?.cancel();
@@ -383,18 +514,40 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
     });
     try {
       final reply = await configRequest(widget.dir, 'tool', {
-        'action': 'core_check',
+        'action': blocked ? 'core_stop_update' : 'core_check',
         'values': widget.values,
         'ticket': widget.ticket,
       }) as Map;
       timer?.cancel();
       if (!mounted) return;
-      Navigator.pop(context, reply['text'] as String? ?? '核心已更新');
+      final outcome = CoreUpdateOutcome.fromReply(reply);
+      if (outcome.blocked case final String reason) {
+        setState(() {
+          busy = false;
+          cancelling = false;
+          cancellable = false;
+          blocked = true;
+          error = reason;
+        });
+      } else if (outcome.installed) {
+        setState(() {
+          busy = false;
+          completed = outcome;
+        });
+      } else {
+        Navigator.pop(context);
+      }
+      widget.onResult(outcome);
     } catch (e) {
       timer?.cancel();
       if (mounted) {
         setState(() {
           busy = false;
+          cancelling = false;
+          cancellable = false;
+          phase = '';
+          downloaded = 0;
+          total = 0;
           error = e is StateError ? e.message : e.toString();
         });
       }
@@ -404,6 +557,8 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
+    final done = completed;
+    final target = widget.values['core']?.trim() ?? '';
     return PopScope(
       canPop: !busy,
       child: Dialog(
@@ -414,7 +569,14 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
           child: GlassCard(
             popover: true,
             padding: const EdgeInsets.all(20),
-            child: Column(
+            child: done != null
+                ? _CoreUpdateDoneBody(
+                    version: done.version!,
+                    restarted: done.restarted!,
+                    warning: done.warning,
+                    onClose: () => Navigator.pop(context),
+                  )
+                : Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -445,10 +607,10 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                           fontFamily: 'monospace',
                         ),
                       ),
-                      if (widget.target.isNotEmpty) ...[
+                      if (target.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         Text(
-                          '目标：${widget.target}',
+                          '目标：$target',
                           style: TextStyle(
                             fontSize: 12,
                             color: c.muted,
@@ -463,12 +625,28 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                 Text(
                   busy
                       ? progress
-                      : '更新会先停止核心，替换后自动重启，期间代理短暂中断。',
+                      : blocked
+                      ? '核心未更新，仍在使用原版本。新版本可能不再支持当前配置中的部分字段，可以先停止核心并完成更新，修改配置后再启动。已下载的文件会直接使用。'
+                      : '如果核心正在运行，更新时会暂时停止服务，替换后自动重启。',
                   style: TextStyle(fontSize: 14, color: c.muted),
                 ),
+                if (busy) ...[
+                  const SizedBox(height: 6),
+                  LinearProgressIndicator(
+                    value: phase == 'download' && total > 0
+                        ? (downloaded / total).clamp(0.0, 1.0).toDouble()
+                        : null,
+                  ),
+                ],
                 if (error.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  Text(error, style: TextStyle(fontSize: 12, color: c.error)),
+                  Text(
+                    error,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: error == '已取消下载' ? c.muted : c.error,
+                    ),
+                  ),
                 ],
                 const SizedBox(height: 14),
                 SizedBox(
@@ -478,15 +656,24 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      if (!busy)
-                        TextButton(
-                          autofocus: true,
-                          onPressed: () => Navigator.pop(context),
-                          child: const Text('稍后'),
+                      TextButton(
+                        autofocus: true,
+                        onPressed: !busy
+                            ? () => Navigator.pop(context)
+                            : (cancellable && !cancelling ? _cancel : null),
+                        child: Text(
+                          !busy
+                              ? '稍后'
+                              : (cancelling ? '正在取消…' : '取消下载'),
                         ),
+                      ),
                       FilledButton(
                         onPressed: busy ? null : _confirm,
-                        child: Text(busy ? '更新中…' : '立即更新'),
+                        child: Text(
+                          busy
+                              ? '更新中…'
+                              : (blocked ? '停止核心并更新' : '立即更新'),
+                        ),
                       ),
                     ],
                   ),

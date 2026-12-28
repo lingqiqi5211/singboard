@@ -6499,7 +6499,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-core"
-version = "5.2.3"
+version = "5.2.10"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6509,11 +6509,13 @@ dependencies = [
  "libc",
  "prost",
  "protox",
+ "regex",
  "reqwest",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "tar",
  "tempfile",
  "tokio",
@@ -6531,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-desktop-core"
-version = "5.2.3"
+version = "5.2.10"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -6543,6 +6545,7 @@ dependencies = [
  "sha2 0.10.9",
  "singboard-service",
  "tar",
+ "tempfile",
  "tokio",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
@@ -6551,7 +6554,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-gpui"
-version = "5.2.3"
+version = "5.2.10"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6575,7 +6578,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-service"
-version = "2.0.2"
+version = "2.0.6"
 dependencies = [
  "embed-resource",
  "serde",
